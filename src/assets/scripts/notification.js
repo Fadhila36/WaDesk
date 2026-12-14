@@ -72,6 +72,7 @@
         iconDataURL(self.icon).then(function(dataUrl) {
             postHost({
                 type: 'notification',
+                private: document.documentElement.dataset.wadeskPrivacy === 'on',
                 title: self.title,
                 body: self.body,
                 icon: dataUrl

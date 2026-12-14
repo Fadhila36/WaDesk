@@ -1,6 +1,6 @@
 # WaDesk {{VERSION}}
 
-WaDesk is a desktop client for WhatsApp Web built with Rust and native platform webviews on Windows, Linux, and macOS.
+WaDesk provides a Windows desktop client for WhatsApp Web. The Linux and macOS packages run the headless MCP server without a chat UI or a WhatsApp connection.
 
 ## What is New in This Release
 

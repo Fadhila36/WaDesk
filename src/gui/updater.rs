@@ -1,7 +1,12 @@
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -13,8 +18,9 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Cache rilis yang sudah terunduh di latar belakang dan siap dipasang
 static READY_UPDATE: Mutex<Option<(UpdateInfo, PathBuf)>> = Mutex::new(None);
 
-/// Path installer yang dijadwalkan untuk dipasang secara senyap saat aplikasi ditutup
-static PENDING_INSTALL_ON_EXIT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PENDING_INSTALL_ON_EXIT: Mutex<Option<String>> = Mutex::new(None);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static CHECKING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Deserialize)]
 pub struct GitHubAsset {
@@ -42,54 +48,61 @@ pub struct UpdateInfo {
 
 /// Mengembalikan versi rilis yang sudah siap diinstal (jika ada) untuk label tray menu
 pub fn get_ready_update_version() -> Option<String> {
-    READY_UPDATE.lock().unwrap().as_ref().map(|(info, _)| info.version.clone())
+    READY_UPDATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(info, _)| info.version.clone())
 }
 
-/// Menjadwalkan installer untuk dijalankan secara otomatis saat aplikasi ditutup (Install on Exit)
-pub fn schedule_install_on_exit(version: &str) {
-    let installer_path = {
-        let lock = READY_UPDATE.lock().unwrap();
-        if let Some((_, ref path)) = *lock {
-            path.clone()
-        } else {
-            std::env::temp_dir().join(format!("WaDesk-Setup-v{}.exe", version))
-        }
-    };
+fn notice(hwnd: HWND, callback: &str, message: &str) {
+    crate::gui::window::eval_script(
+        hwnd,
+        &format!("window.{callback}?.({});", serde_json::json!(message)),
+    );
+}
 
-    if installer_path.exists() {
-        *PENDING_INSTALL_ON_EXIT.lock().unwrap() = Some(installer_path);
+fn ready(version: &str) -> Option<(UpdateInfo, PathBuf)> {
+    READY_UPDATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(info, path)| info.version == version && path.is_file())
+        .cloned()
+}
+
+pub fn schedule_install_on_exit(hwnd: HWND, version: &str) {
+    if ready(version).is_some() {
+        *PENDING_INSTALL_ON_EXIT.lock().unwrap() = Some(version.to_owned());
+        notice(
+            hwnd,
+            "wadeskShowToast",
+            "Pembaruan akan dipasang saat Anda memilih Keluar di menu tray.",
+        );
+    } else {
+        notice(
+            hwnd,
+            "wadeskUpdateError",
+            "Pemasang belum siap. Periksa pembaruan lagi.",
+        );
     }
 }
 
-/// Menjalankan installer yang tertunda saat aplikasi ditutup
 pub fn execute_pending_install_on_exit() {
     let pending = PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
-    if let Some(path) = pending {
-        if path.exists() {
-            let wide_path: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let wide_args: Vec<u16> = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART\0"
-                .encode_utf16()
-                .collect();
-            unsafe {
-                let _ = ShellExecuteW(
-                    HWND(std::ptr::null_mut()),
-                    w!("open"),
-                    PCWSTR(wide_path.as_ptr()),
-                    PCWSTR(wide_args.as_ptr()),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
+    if let Some(version) = pending {
+        if let Err(err) = launch_ready(&version) {
+            eprintln!("Install on exit failed: {err}");
         }
+    }
+    if let Some((_, path)) = READY_UPDATE.lock().unwrap().take() {
+        let _ = std::fs::remove_file(path);
     }
 }
 
 /// Menunda pemberitahuan pembaruan selama 24 jam
 pub fn snooze_update() {
+    PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -99,44 +112,33 @@ pub fn snooze_update() {
 
 /// Melewati notifikasi pembaruan untuk versi tertentu
 pub fn skip_update(version: &str) {
+    PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
     crate::gui::window::update_preferences(|p| p.skip_version(version));
 }
 
 /// Membandingkan semver: mengembalikan true jika `latest` > `current`.
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let clean_v = |s: &str| -> Vec<u64> {
-        s.trim_start_matches('v')
-            .split(['.', '-'])
-            .filter_map(|part| part.parse::<u64>().ok())
-            .collect()
-    };
-
-    let cur_parts = clean_v(current);
-    let lat_parts = clean_v(latest);
-
-    for (c, l) in cur_parts.iter().zip(lat_parts.iter()) {
-        if l > c {
-            return true;
-        } else if l < c {
-            return false;
-        }
+    fn stable(v: &str) -> Option<[u64; 3]> {
+        let parts = v
+            .strip_prefix('v')
+            .unwrap_or(v)
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        parts.try_into().ok()
     }
-    lat_parts.len() > cur_parts.len()
+    matches!((stable(current),stable(latest)),(Some(a),Some(b)) if b>a)
 }
 
-/// Ekstrak hash SHA-256 64 karakter hex dari release body markdown jika tersedia
-pub fn extract_expected_checksum(body: &str) -> Option<String> {
-    for line in body.lines() {
-        let lower = line.to_lowercase();
-        if lower.contains("sha256") || lower.contains("checksum") {
-            for word in line.split(|c: char| !c.is_alphanumeric()) {
-                if word.len() == 64 && word.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(word.to_lowercase());
-                }
-            }
-        }
-    }
-    None
+fn installer_checksum(manifest: &str, name: &str) -> Option<String> {
+    manifest.lines().find_map(|line| {
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hash.to_lowercase())
+    })
 }
 
 /// Menghitung SHA-256 dari file di disk
@@ -164,44 +166,53 @@ pub fn verify_sha256(path: &Path, expected: &str) -> bool {
 
 /// Mengecek rilis terbaru secara asinkron dari GitHub Releases API
 pub async fn fetch_latest_release() -> anyhow::Result<Option<UpdateInfo>> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        GITHUB_REPO
+    );
     let client = reqwest::Client::builder()
         .user_agent(format!("WaDesk-AutoUpdater/{}", CURRENT_VERSION))
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
 
-    let resp = client.get(&url).send().await?;
-    if !resp.status().is_success() {
+    let rel: GitHubRelease = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let version = rel
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&rel.tag_name)
+        .to_owned();
+    if !is_newer_version(CURRENT_VERSION, &rel.tag_name) {
         return Ok(None);
     }
-
-    let rel: GitHubRelease = resp.json().await?;
-    let latest_ver = rel.tag_name.trim_start_matches('v').to_string();
-
-    if is_newer_version(CURRENT_VERSION, &latest_ver) {
-        // Cari asset setup installer (.exe)
-        let installer_asset = rel.assets.iter().find(|a| {
-            let n = a.name.to_lowercase();
-            n.ends_with(".exe") && (n.contains("setup") || n.contains("wadesk"))
-        });
-
-        let download_url = installer_asset
-            .map(|a| a.browser_download_url.clone())
-            .unwrap_or_else(|| rel.html_url.clone());
-
-        let body_text = rel.body.unwrap_or_default();
-        let expected_checksum = extract_expected_checksum(&body_text);
-
-        Ok(Some(UpdateInfo {
-            version: latest_ver,
-            release_notes: body_text,
-            release_url: rel.html_url,
-            download_url: Some(download_url),
-            expected_checksum,
-        }))
-    } else {
-        Ok(None)
+    let name = format!("WaDesk-Setup-{version}-x86_64.exe");
+    let asset = |name: &str| rel.assets.iter().find(|a| a.name == name);
+    let mut info = UpdateInfo {
+        version,
+        release_notes: rel.body.unwrap_or_default(),
+        release_url: rel.html_url,
+        download_url: None,
+        expected_checksum: None,
+    };
+    if let (Some(installer), Some(sums)) = (asset(&name), asset("SHA256SUMS.txt")) {
+        let manifest = client
+            .get(&sums.browser_download_url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        if let Some(hash) = installer_checksum(&manifest, &name) {
+            info.expected_checksum = Some(hash);
+            info.download_url = Some(installer.browser_download_url.clone());
+        }
     }
+    Ok(Some(info))
 }
 
 /// Mengekstrak poin-poin fitur & perbaikan dari release body Markdown agar tampil bersih dan profesional
@@ -221,7 +232,10 @@ pub fn extract_highlights(raw_notes: &str) -> Vec<String> {
 
         if in_changelog && trimmed.starts_with("- ") {
             let item = trimmed.trim_start_matches("- ").trim();
-            if item.contains("[skip ci]") || item.starts_with("chore(release):") || item.starts_with("bump version") {
+            if item.contains("[skip ci]")
+                || item.starts_with("chore(release):")
+                || item.starts_with("bump version")
+            {
                 continue;
             }
 
@@ -249,8 +263,13 @@ pub fn extract_highlights(raw_notes: &str) -> Vec<String> {
         for line in raw_notes.lines() {
             let t = line.trim();
             if t.starts_with("- ") || t.starts_with("* ") {
-                let item = t.trim_start_matches(|c| c == '-' || c == '*' || c == ' ').trim();
-                if item.contains("[skip ci]") || item.starts_with("chore(release):") || item.starts_with("bump version") {
+                let item = t
+                    .trim_start_matches(|c| c == '-' || c == '*' || c == ' ')
+                    .trim();
+                if item.contains("[skip ci]")
+                    || item.starts_with("chore(release):")
+                    || item.starts_with("bump version")
+                {
                     continue;
                 }
                 if !item.is_empty() {
@@ -285,353 +304,240 @@ pub fn show_update_modal(hwnd: HWND, info: &UpdateInfo, is_ready: bool) {
     crate::gui::window::eval_script(hwnd, &script);
 }
 
-/// Jalankan installer pembaruan dengan silent flag otomatis (/VERYSILENT /SUPPRESSMSGBOXES /NORESTART)
-pub fn execute_installer(installer_path: &Path, hwnd: Option<HWND>) -> bool {
-    let wide_path: Vec<u16> = installer_path
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // Parameter unattended installation untuk Inno Setup / NSIS
-    let wide_args: Vec<u16> = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART\0"
+pub fn open_release() {
+    let url: Vec<u16> = format!("https://github.com/{GITHUB_REPO}/releases/latest\0")
         .encode_utf16()
         .collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            HWND::default(),
+            w!("open"),
+            PCWSTR(url.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
 
-    let res = unsafe {
+fn launch_ready(version: &str) -> anyhow::Result<()> {
+    let (info, path) = ready(version)
+        .ok_or_else(|| anyhow::anyhow!("Pemasang tidak tersedia. Periksa pembaruan lagi."))?;
+    if !info
+        .expected_checksum
+        .as_ref()
+        .is_some_and(|hash| verify_sha256(&path, hash))
+    {
+        READY_UPDATE.lock().unwrap().take();
+        anyhow::bail!("Checksum tidak cocok. Unduh ulang dari menu tray.");
+    }
+    let wide_path: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+    let status = unsafe {
         ShellExecuteW(
-            HWND(std::ptr::null_mut()),
+            HWND::default(),
             w!("open"),
             PCWSTR(wide_path.as_ptr()),
-            PCWSTR(wide_args.as_ptr()),
+            w!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
-
-    let code = res.0 as isize;
-    if code <= 32 {
-        if let Some(h) = hwnd {
-            let msg = format!("Gagal menjalankan pemasang (Kode Windows: {}).", code);
-            let script = format!(
-                "window.wadeskUpdateError && window.wadeskUpdateError('{}');",
-                msg
-            );
-            crate::gui::window::eval_script(h, &script);
-        }
-        return false;
-    }
-
-    // Beri jeda 800ms lalu tutup WaDesk agar installer dapat mengganti binary tanpa konflik kunci file
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
-        }
-    });
-    true
+    anyhow::ensure!(
+        status.0 as isize > 32,
+        "Windows gagal membuka pemasang ({}).",
+        status.0 as isize
+    );
+    READY_UPDATE.lock().unwrap().take();
+    Ok(())
 }
 
-/// Menjalankan file installer yang sudah ter-preload di latar belakang
+// Called by the WebView message handler on the window thread.
 pub fn execute_preloaded_installer(hwnd: HWND, version: &str) {
-    let ready_opt = READY_UPDATE.lock().unwrap().take();
-    let installer_path = if let Some((_, path)) = ready_opt {
-        path
-    } else {
-        std::env::temp_dir().join(format!("WaDesk-Setup-v{}.exe", version))
-    };
-
-    if installer_path.exists() && std::fs::metadata(&installer_path).map(|m| m.len() > 100_000).unwrap_or(false) {
-        execute_installer(&installer_path, Some(hwnd));
-    } else {
-        // Fallback jika file terhapus: buka halaman download
-        let fallback_url = format!("https://github.com/{}/releases/latest", GITHUB_REPO);
-        let wide_url: Vec<u16> = fallback_url.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            let _ = ShellExecuteW(
-                HWND(std::ptr::null_mut()),
-                w!("open"),
-                PCWSTR(wide_url.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-        }
-        let script = "window.wadeskUpdateError && window.wadeskUpdateError('File installer belum siap. Mengalihkan ke halaman rilis...');";
-        crate::gui::window::eval_script(hwnd, script);
+    PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
+    match launch_ready(version) {
+        Ok(()) => unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) },
+        Err(err) => notice(hwnd, "wadeskUpdateError", &err.to_string()),
     }
 }
 
-/// Trigger manual saat user mengklik "Cek Pembaruan" atau "Pasang Pembaruan" dari Tray
+pub fn on_ui_ready(hwnd: HWND) {
+    if !STARTED.swap(true, Ordering::SeqCst) {
+        spawn_background_update_check(hwnd, true);
+    }
+}
+
 pub fn trigger_manual_update_or_install(hwnd: HWND) {
-    let ready_opt = READY_UPDATE.lock().unwrap().clone();
-    if let Some((info, _)) = ready_opt {
-        show_update_modal(hwnd, &info, true);
-    } else {
-        spawn_background_update_check(hwnd, false);
+    let cached = READY_UPDATE.lock().unwrap().clone();
+    if let Some((info, path)) = cached {
+        if path.is_file() {
+            show_update_modal(hwnd, &info, true);
+            return;
+        }
+        READY_UPDATE.lock().unwrap().take();
     }
+    spawn_background_update_check(hwnd, false);
 }
 
-/// Mengunduh installer pembaruan di latar belakang tanpa membuka browser eksternal,
-/// memverifikasi SHA-256 (jika ada), melaporkan progres, dan menjalankan installer.
-pub fn spawn_background_download(hwnd: HWND, url: String, version: String) {
-    let hwnd_raw = hwnd.0 as usize;
-    std::thread::spawn(move || {
-        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        rt.block_on(async move {
-            let client = match reqwest::Client::builder()
-                .user_agent(format!("WaDesk/{}", CURRENT_VERSION))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    crate::gui::window::eval_script(
-                        hwnd,
-                        &format!("window.wadeskUpdateError && window.wadeskUpdateError('Koneksi gagal: {}');", e),
-                    );
-                    return;
-                }
-            };
-
-            crate::gui::window::eval_script(
-                hwnd,
-                "window.wadeskUpdateProgress && window.wadeskUpdateProgress(5, 'Menghubungkan ke server rilis...');",
-            );
-
-            let mut resp = match client.get(&url).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    crate::gui::window::eval_script(
-                        hwnd,
-                        &format!("window.wadeskUpdateError && window.wadeskUpdateError('Gagal mengunduh: {}');", e),
-                    );
-                    return;
-                }
-            };
-
-            if !resp.status().is_success() {
-                crate::gui::window::eval_script(
-                    hwnd,
-                    &format!("window.wadeskUpdateError && window.wadeskUpdateError('Status server HTTP {}');", resp.status()),
-                );
-                return;
-            }
-
-            let total_size = resp.content_length().unwrap_or(0);
-            let temp_file = std::env::temp_dir().join(format!("WaDesk-Setup-v{}.exe", version));
-
-            let mut file = match std::fs::File::create(&temp_file) {
-                Ok(f) => f,
-                Err(e) => {
-                    crate::gui::window::eval_script(
-                        hwnd,
-                        &format!("window.wadeskUpdateError && window.wadeskUpdateError('Gagal membuat file: {}');", e),
-                    );
-                    return;
-                }
-            };
-
-            use std::io::Write;
-            let mut downloaded: u64 = 0;
-            let mut last_percent: u32 = 0;
-
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                if let Err(e) = file.write_all(&chunk) {
-                    crate::gui::window::eval_script(
-                        hwnd,
-                        &format!("window.wadeskUpdateError && window.wadeskUpdateError('Gagal menyimpan unduhan: {}');", e),
-                    );
-                    return;
-                }
-                downloaded += chunk.len() as u64;
-
-                let percent = if total_size > 0 {
-                    (((downloaded as f64) / (total_size as f64)) * 100.0) as u32
-                } else {
-                    50
-                };
-
-                if percent >= last_percent + 2 || percent >= 100 {
-                    last_percent = percent;
-                    let downloaded_mb = (downloaded as f64) / (1024.0 * 1024.0);
-                    let total_mb = (total_size as f64) / (1024.0 * 1024.0);
-                    let status = if total_size > 0 {
-                        format!("Mengunduh... ({:.1} MB / {:.1} MB)", downloaded_mb, total_mb)
-                    } else {
-                        format!("Mengunduh... ({:.1} MB)", downloaded_mb)
-                    };
-                    crate::gui::window::eval_script(
-                        hwnd,
-                        &format!("window.wadeskUpdateProgress && window.wadeskUpdateProgress({}, '{}');", percent.min(99), status),
-                    );
-                }
-            }
-
-            let _ = file.flush();
-
-            crate::gui::window::eval_script(
-                hwnd,
-                "window.wadeskUpdateProgress && window.wadeskUpdateProgress(100, 'Unduhan selesai! Memulai penginstalan...');",
-            );
-
-            tokio::time::sleep(tokio::time::Duration::from_millis(600)).await;
-
-            execute_installer(&temp_file, Some(hwnd));
-        });
-    });
-}
-
-/// Membersihkan file installer lama di direktori sementara Windows (%TEMP%)
-pub fn cleanup_temp_installers() {
-    let temp_dir = std::env::temp_dir();
-    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(file_name) = path.file_name().and_then(|f| f.to_str()) {
-                if file_name.starts_with("WaDesk-Setup-v") && (file_name.ends_with(".exe") || file_name.ends_with(".exe.part")) {
-                    let is_current_cached = READY_UPDATE
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .map(|(_, p)| p == &path)
-                        .unwrap_or(false);
-
-                    if !is_current_cached {
-                        let _ = std::fs::remove_file(&path);
+async fn download(hwnd: HWND, info: &UpdateInfo, progress: bool) -> anyhow::Result<PathBuf> {
+    let url = info
+        .download_url
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Unduhan tidak tersedia"))?;
+    let expected = info
+        .expected_checksum
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("Checksum tidak tersedia"))?;
+    let client = reqwest::Client::builder()
+        .user_agent("WaDesk")
+        .timeout(Duration::from_secs(180))
+        .build()?;
+    let mut resp = client.get(url).send().await?.error_for_status()?;
+    let total = resp.content_length();
+    // Concurrent profiles must never replace or clean up each other's downloads.
+    let path = std::env::temp_dir().join(format!(
+        "WaDesk-Setup-v{}-{:016x}.exe",
+        info.version,
+        rand::random::<u64>()
+    ));
+    let part = path.with_extension("exe.part");
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&part)?;
+    let result: anyhow::Result<()> = async {
+        let mut bytes = 0u64;
+        let mut shown = 0;
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk)?;
+            bytes += chunk.len() as u64;
+            if progress {
+                if let Some(size) = total.filter(|n| *n > 0) {
+                    let percent = (bytes * 100 / size).min(99);
+                    if percent > shown {
+                        shown = percent;
+                        crate::gui::window::eval_script(
+                            hwnd,
+                            &format!(
+                                "window.wadeskUpdateProgress?.({percent}, 'Mengunduh pembaruan…');"
+                            ),
+                        );
                     }
                 }
             }
         }
+        file.flush()?;
+        drop(file);
+        anyhow::ensure!(
+            bytes > 0 && !total.is_some_and(|n| n != bytes),
+            "Unduhan tidak lengkap"
+        );
+        anyhow::ensure!(
+            verify_sha256(&part, expected),
+            "Checksum unduhan tidak cocok"
+        );
+        std::fs::rename(&part, &path)?;
+        Ok(())
     }
+    .await;
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result?;
+    Ok(path)
 }
 
-/// Background task yang otomatis memeriksa pembaruan saat startup atau manual trigger,
-/// melakukan silent background pre-download saat startup agar pembaruan instan,
-/// dan mematuhi aturan snooze / skip version.
-pub fn spawn_background_update_check(hwnd: HWND, silent_if_latest: bool) {
-    let hwnd_raw = hwnd.0 as usize;
+pub fn spawn_background_download(hwnd: HWND, version: String) {
+    start_check(hwnd, false, Some(version));
+}
+
+pub fn spawn_background_update_check(hwnd: HWND, silent: bool) {
+    start_check(hwnd, silent, None);
+}
+
+fn start_check(hwnd: HWND, silent: bool, requested: Option<String>) {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        if !silent {
+            notice(
+                hwnd,
+                "wadeskUpdateError",
+                "Pemeriksaan pembaruan sedang berjalan.",
+            );
+        }
+        return;
+    }
+    let raw = hwnd.0 as usize;
     std::thread::spawn(move || {
-        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-        let rt = match tokio::runtime::Builder::new_current_thread()
+        let hwnd = HWND(raw as *mut _);
+        let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-        {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        rt.block_on(async move {
-            // Bersihkan installer usang di %TEMP% dan tunggu WebView selesai memuat
-            if silent_if_latest {
-                cleanup_temp_installers();
-                tokio::time::sleep(tokio::time::Duration::from_secs(4)).await;
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(check_release(hwnd, silent, requested.as_deref())));
+        CHECKING.store(false, Ordering::SeqCst);
+        if let Err(err) = result {
+            eprintln!("Update: {err}");
+            if !silent {
+                notice(
+                    hwnd,
+                    "wadeskUpdateError",
+                    &format!("Pembaruan gagal. {err}"),
+                );
             }
-
-            let prefs = crate::gui::window::get_preferences();
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-
-            match fetch_latest_release().await {
-                Ok(Some(info)) => {
-                    // Cek apakah update disnooze atau dilewati oleh pengguna
-                    if silent_if_latest && prefs.is_update_suppressed(&info.version, now) {
-                        return;
-                    }
-
-                    // Silent Background Pre-download jika ada download URL
-                    if let Some(ref dl_url) = info.download_url {
-                        let temp_file = std::env::temp_dir().join(format!("WaDesk-Setup-v{}.exe", info.version));
-                        let part_file = std::env::temp_dir().join(format!("WaDesk-Setup-v{}.exe.part", info.version));
-                        let should_download = !temp_file.exists();
-
-                        if should_download {
-                            let client = reqwest::Client::builder()
-                                .user_agent(format!("WaDesk/{}", CURRENT_VERSION))
-                                .build();
-
-                            if let Ok(c) = client {
-                                if let Ok(mut resp) = c.get(dl_url).send().await {
-                                    if resp.status().is_success() {
-                                        if let Ok(mut f) = std::fs::File::create(&part_file) {
-                                            use std::io::Write;
-                                            let mut write_ok = true;
-                                            while let Ok(Some(chunk)) = resp.chunk().await {
-                                                if f.write_all(&chunk).is_err() {
-                                                    write_ok = false;
-                                                    break;
-                                                }
-                                            }
-                                            let _ = f.flush();
-                                            drop(f);
-                                            if write_ok {
-                                                let _ = std::fs::rename(&part_file, &temp_file);
-                                            } else {
-                                                let _ = std::fs::remove_file(&part_file);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Verifikasi SHA-256 jika ada hash, atau minimal file ada dan size > 500 KB
-                        let is_valid = if let Some(ref expected) = info.expected_checksum {
-                            verify_sha256(&temp_file, expected)
-                        } else {
-                            temp_file.exists() && std::fs::metadata(&temp_file).map(|m| m.len() > 500_000).unwrap_or(false)
-                        };
-
-                        if is_valid {
-                            *READY_UPDATE.lock().unwrap() = Some((info.clone(), temp_file.clone()));
-                            // Jadwalkan otomatis pasang saat keluar sebagai default yang aman bagi user
-                            *PENDING_INSTALL_ON_EXIT.lock().unwrap() = Some(temp_file);
-                            show_update_modal(hwnd, &info, true);
-                            return;
-                        }
-                    }
-
-                    // Jika pre-download tidak selesai atau download_url berupa release page
-                    show_update_modal(hwnd, &info, false);
-                }
-                Ok(None) => {
-                    if !silent_if_latest {
-                        let msg = format!("WaDesk v{} sudah menggunakan versi terbaru.", CURRENT_VERSION);
-                        let script = format!(
-                            "window.wadeskShowToast && window.wadeskShowToast('{}');",
-                            msg
-                        );
-                        crate::gui::window::eval_script(hwnd, &script);
-                        crate::gui::tray::TrayIcon::show_balloon_static(hwnd, "WaDesk Update", &msg);
-                    }
-                }
-                Err(e) => {
-                    if !silent_if_latest {
-                        let script = format!(
-                            "window.wadeskShowToast && window.wadeskShowToast('Gagal memeriksa pembaruan: {}');",
-                            e
-                        );
-                        crate::gui::window::eval_script(hwnd, &script);
-                        crate::gui::tray::TrayIcon::show_balloon_static(hwnd, "WaDesk Update", "Gagal terhubung ke server pembaruan.");
-                    }
-                }
-            }
-        });
+        }
     });
 }
 
-/// Pemeriksaan pembaruan manual yang dipicu pengguna dari menu tray
-pub fn check_for_updates_manual(hwnd: HWND) {
-    spawn_background_update_check(hwnd, false);
+fn suppressed(version: &str) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    crate::gui::window::get_preferences().is_update_suppressed(version, now)
+}
+
+async fn check_release(hwnd: HWND, silent: bool, requested: Option<&str>) -> anyhow::Result<()> {
+    let Some(info) = fetch_latest_release().await? else {
+        if requested.is_some() {
+            anyhow::bail!("Rilis tidak tersedia lagi.");
+        }
+        if !silent {
+            notice(
+                hwnd,
+                "wadeskShowToast",
+                "WaDesk sudah menggunakan versi terbaru.",
+            );
+        }
+        return Ok(());
+    };
+    if silent && suppressed(&info.version) {
+        return Ok(());
+    }
+    if info.download_url.is_none() || requested.is_some_and(|v| v != info.version) {
+        show_update_modal(hwnd, &info, false);
+        return Ok(());
+    }
+    match download(hwnd, &info, requested.is_some()).await {
+        Ok(path) => {
+            if let Some((_, old)) = READY_UPDATE.lock().unwrap().replace((info.clone(), path)) {
+                let _ = std::fs::remove_file(old);
+            }
+            if !suppressed(&info.version) || !silent && requested.is_none() {
+                show_update_modal(hwnd, &info, true);
+            } else if requested.is_some() {
+                notice(
+                    hwnd,
+                    "wadeskShowToast",
+                    "Unduhan selesai. Pilih Pasang Pembaruan di menu tray.",
+                );
+            }
+        }
+        Err(err) if requested.is_none() => {
+            eprintln!("Pre-download: {err}");
+            show_update_modal(hwnd, &info, false);
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -670,52 +576,94 @@ Run the installer or portable exe.
     }
 
     #[test]
-    fn test_extract_expected_checksum() {
-        let body = "Release v1.0.8\nSHA256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nEnjoy!";
-        let hash = extract_expected_checksum(body);
-        assert_eq!(hash, Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".to_string()));
-
-        let no_hash_body = "Regular notes without checksum";
-        assert_eq!(extract_expected_checksum(no_hash_body), None);
+    fn test_installer_checksum() {
+        let manifest = format!(
+            "{}  mac.zip\n{}  setup.exe\n",
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        assert_eq!(
+            installer_checksum(&manifest, "setup.exe"),
+            Some("b".repeat(64))
+        );
+        assert_eq!(installer_checksum(&manifest, "missing.exe"), None);
+        assert_eq!(installer_checksum("bad  setup.exe", "setup.exe"), None);
     }
 
     #[test]
     fn test_compute_file_sha256() {
         let temp_dir = std::env::temp_dir();
-        let test_file = temp_dir.join("wadesk_test_hash.txt");
+        let test_file = temp_dir.join(format!("wadesk_test_hash_{}.txt", std::process::id()));
         std::fs::write(&test_file, b"WaDesk Secure Updater").expect("write test file");
 
         let hash = compute_file_sha256(&test_file).expect("compute hash");
         assert_eq!(hash.len(), 64);
 
         assert!(verify_sha256(&test_file, &hash));
-        assert!(!verify_sha256(&test_file, "0000000000000000000000000000000000000000000000000000000000000000"));
+        assert!(!verify_sha256(
+            &test_file,
+            "0000000000000000000000000000000000000000000000000000000000000000"
+        ));
 
         let _ = std::fs::remove_file(test_file);
     }
 
     #[test]
-    fn test_cleanup_temp_installers() {
-        let temp_dir = std::env::temp_dir();
-        let dummy_old_installer = temp_dir.join("WaDesk-Setup-v0.9.0-test.exe");
-        std::fs::write(&dummy_old_installer, b"old installer payload").expect("create dummy old installer");
-        assert!(dummy_old_installer.exists());
+    fn rejects_non_release_versions() {
+        for tag in ["1.0.24-beta", "2.broken", "1.0.23.1"] {
+            assert!(!is_newer_version("1.0.23", tag));
+        }
+    }
 
-        cleanup_temp_installers();
-        assert!(!dummy_old_installer.exists(), "Old temp installer should be cleaned up");
+    #[tokio::test]
+    async fn download_checks_content_and_rejects_truncated_streams() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (length, valid) in [(3, true), (3, false), (10, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/setup", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 2048];
+                assert!(socket.read(&mut req).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\nabc"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            });
+            let info = UpdateInfo {
+                version: "2.0.0".into(),
+                release_notes: String::new(),
+                release_url: String::new(),
+                download_url: Some(url),
+                expected_checksum: Some(if valid {
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()
+                } else {
+                    "0".repeat(64)
+                }),
+            };
+            let result = download(HWND::default(), &info, false).await;
+            server.await.unwrap();
+            if valid && length == 3 {
+                let path = result.unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), b"abc");
+                assert!(!path.with_extension("exe.part").exists());
+                std::fs::remove_file(path).unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+        }
     }
 
     #[test]
-    fn test_schedule_install_on_exit() {
-        let temp_dir = std::env::temp_dir();
-        let dummy_installer = temp_dir.join("WaDesk-Setup-v99.9.9.exe");
-        std::fs::write(&dummy_installer, b"dummy installer payload").expect("create dummy installer");
-
-        schedule_install_on_exit("99.9.9");
-        let pending = PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
-        assert!(pending.is_some());
-        assert_eq!(pending.unwrap(), dummy_installer);
-
-        let _ = std::fs::remove_file(dummy_installer);
+    fn snooze_and_skip_cancel_pending_installation() {
+        for skip in [true, false] {
+            *PENDING_INSTALL_ON_EXIT.lock().unwrap() = Some("2.0.0".into());
+            if skip {
+                skip_update("2.0.0");
+            } else {
+                snooze_update();
+            }
+            assert!(PENDING_INSTALL_ON_EXIT.lock().unwrap().take().is_none());
+        }
     }
 }

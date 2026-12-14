@@ -2,7 +2,9 @@ use crate::error::{Result, WaDeskError};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+};
 
 pub struct SingleInstanceGuard {
     handle: HANDLE,
@@ -33,7 +35,10 @@ impl SingleInstanceGuard {
 
     /// Jika bukan instance utama, coba cari jendela yang sedang terbuka dan bawa ke foreground
     pub fn focus_existing_window(&self, window_title: &str) -> bool {
-        let wide_title: Vec<u16> = window_title.encode_utf16().chain(std::iter::once(0)).collect();
+        let wide_title: Vec<u16> = window_title
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let class_name = windows::core::w!("WaDeskWindowClass");
         unsafe {
             // Coba cari berdasarkan judul jendela

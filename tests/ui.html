@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WaDesk UI regressions</title>
+<pre id="results"></pre>
+<div id="pane-side"></div>
+<div id="main"><header><span title="Rina">Rina</span></header>
+<footer><div contenteditable="true"></div><button aria-label="Send">Send</button></footer></div>
+<script>
+const messages = [];
+window.addEventListener('unhandledrejection', event => {
+    document.querySelector('#results').textContent += 'ERROR ' + event.reason;
+});
+window.chrome = window.chrome || {};
+window.chrome.webview = {postMessage: message => messages.push(message)};
+</script>
+<script src="../src/assets/scripts/privacy.js"></script>
+<script src="../src/assets/scripts/overlay.js"></script>
+<script src="../src/assets/scripts/updater.js"></script>
+<script src="../src/assets/scripts/agent.js"></script>
+<script>
+document.addEventListener('DOMContentLoaded', async () => {
+    const results = document.querySelector('#results');
+    let fails = 0;
+    function check(condition, name) {
+        if (!condition) fails++;
+        results.textContent += (condition ? 'PASS ' : 'FAIL ') + name + '\n';
+    }
+    async function call(fn, args = {}) {
+        const id = String(messages.length);
+        await window.wadeskAgent.call(id, fn, JSON.stringify(args));
+        return messages.find(m => m.id === id).result;
+    }
+    const pane = document.querySelector('#pane-side');
+    let clicked = '';
+    for (const name of ['Rina Kantor','Rina']) {
+        const row = document.createElement('div');
+        row.dataset.testid = 'cell-frame-container';
+        row.role = 'listitem';
+        row.innerHTML = '<div data-testid="cell-frame-title"><span>' + name + '</span></div>';
+        row.onclick = () => { clicked = name; };
+        pane.append(row);
+    }
+    const opened = await call('open_chat', {name:'Rina'});
+    check(opened.opened && clicked === 'Rina', 'exact match before partial match');
+    pane.append(pane.lastChild.cloneNode(true));
+    check(!(await call('open_chat',{name:'Rina'})).opened, 'reject ambiguous recipient');
+    for (const row of pane.children) delete row.dataset.testid;
+    check((await call('list_chats')).length === 3, 'fallback list selector');
+    const input = document.querySelector('footer div');
+    input.textContent = 'draft';
+    let clicks = 0;
+    document.querySelector('footer button').onclick = () => clicks++;
+    await call('send_message',{text:'test',chat:'Rina'});
+    check(!clicks && input.textContent === 'draft','preserve drafts');
+    input.textContent = '';
+    await call('send_message',{text:'test',chat:'Doni'});
+    check(!clicks && !input.textContent,'reject changed recipient');
+    pane.lastChild.remove();
+    document.querySelector('footer button').onclick = () => { clicks++; input.textContent = ''; };
+    const sent = await call('send_message',{text:'halo',chat:'Rina'});
+    check(sent.ok && sent.status==='submitted' && clicks === 1,'submit once after checking recipient');
+    check(!!(await call('read_messages',{limit:-1})).error, 'invalid message limit');
+    const image = document.createElement('div');
+    image.className = 'message-in';
+    const canvas = document.createElement('canvas');
+    canvas.width = 100;
+    canvas.height = 50;
+    const original = new Image();
+    original.src = canvas.toDataURL('image/png');
+    image.append(original);
+    document.body.append(image);
+    await original.decode();
+    const media = (await call('read_messages',{max_media_size:40})).messages[0].media;
+    check(media?.data_url?.startsWith('data:'+media.mime_type+';'), 'thumbnail MIME');
+    const thumb = new Image();
+    thumb.src = media.data_url;
+    await thumb.decode();
+    check(thumb.naturalWidth === 40 && thumb.naturalHeight === 20, 'PNG dimensions respect thumbnail limit');
+    check(messages.some(m=>m.type==='ui_ready'), 'request saved settings on document load');
+    window.wadeskSetAutoBlur(true,0.01);
+    window.wadeskOnWindowBlur();
+    await new Promise(resolve=>setTimeout(resolve,40));
+    check(document.documentElement.dataset.wadeskPrivacy==='on','auto blur after inactivity');
+    window.wadeskSetAutoBlur(false,30);
+    check(!document.documentElement.dataset.wadeskPrivacy,'disable clears automatic blur');
+    window.wadeskOverlay.open();
+    window.wadeskRenderAccounts([{id:'work',name:'A <b>Work</b>'}],'work');
+    const accounts = document.getElementById('wadesk-overlay-root').shadowRoot;
+    check(accounts.querySelector('.active .wadesk-row-name').textContent==='A <b>Work</b>', 'literal account name');
+    check(!accounts.querySelector('.active .delete'),'protect active account');
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check(!accounts.querySelector('.wadesk-backdrop.show'), 'Escape closes accounts');
+    const update = document.getElementById('wadesk-update-root').shadowRoot;
+    const button = id => update.getElementById('wadesk-btn-'+id);
+    const data = {latestVersion:'2.0.0', isReady:true};
+    window.wadeskShowUpdateModal(data);
+    button('close').click();
+    window.wadeskShowUpdateModal(data);
+    document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check(!messages.some(m=>m.type==='schedule_install_on_exit'), 'dismiss never schedules install');
+    window.wadeskShowUpdateModal(data);
+    button('later').click();
+    check(messages.filter(m=>m.type==='schedule_install_on_exit').length===1, 'schedule once by explicit choice');
+    window.wadeskShowUpdateModal(data);
+    button('download').click();
+    check(button('download').disabled, 'prevent repeated restart');
+    button('later').click();
+    window.wadeskUpdateError('example');
+    check(update.querySelector('.wadesk-progress-card.show') && !button('download').disabled,'visible error and retry');
+    check(update.querySelector('.wadesk-update-modal').scrollWidth <= innerWidth, 'fits narrow viewport');
+    button('later').click();
+    check(messages.filter(m=>m.type==='schedule_install_on_exit').length===1,'error close does not install');
+    window.wadeskShowUpdateModal({latestVersion:'2.0.1', isReady:false,downloadUrl:null});
+    button('download').click();
+    check(messages.at(-1).type==='open_release','missing installer opens release page');
+    results.dataset.failures = String(fails);
+});
+</script>

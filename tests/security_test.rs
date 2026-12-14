@@ -5,9 +5,16 @@ fn test_token_generation_entropy() {
     let token1 = TokenManager::generate_token();
     let token2 = TokenManager::generate_token();
 
-    assert_eq!(token1.len(), 48, "Token must be 48 hex characters (24 bytes)");
+    assert_eq!(
+        token1.len(),
+        48,
+        "Token must be 48 hex characters (24 bytes)"
+    );
     assert_eq!(token2.len(), 48);
-    assert_ne!(token1, token2, "Subsequent tokens must be cryptographically unique");
+    assert_ne!(
+        token1, token2,
+        "Subsequent tokens must be cryptographically unique"
+    );
 }
 
 #[test]
@@ -29,7 +36,8 @@ fn test_token_persistence() {
     let _ = std::fs::create_dir_all(&temp_dir);
     let token_path = temp_dir.join("mcp-token");
 
-    let t1 = TokenManager::get_or_create_token(&token_path).expect("first read/create must succeed");
+    let t1 =
+        TokenManager::get_or_create_token(&token_path).expect("first read/create must succeed");
     assert_eq!(t1.len(), 48);
 
     let t2 = TokenManager::get_or_create_token(&token_path).expect("second read must succeed");
@@ -43,8 +51,14 @@ fn test_token_persistence() {
 fn test_dpapi_encryption() {
     let plain = b"Secret data for testing DPAPI encryption";
     let encrypted = TokenManager::dpapi_encrypt(plain).expect("DPAPI encrypt should succeed");
-    assert_ne!(encrypted, plain, "Encrypted data must differ from plaintext");
+    assert_ne!(
+        encrypted, plain,
+        "Encrypted data must differ from plaintext"
+    );
 
     let decrypted = TokenManager::dpapi_decrypt(&encrypted).expect("DPAPI decrypt should succeed");
-    assert_eq!(decrypted, plain, "Decrypted data must match original plaintext");
+    assert_eq!(
+        decrypted, plain,
+        "Decrypted data must match original plaintext"
+    );
 }

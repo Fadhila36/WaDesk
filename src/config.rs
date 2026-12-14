@@ -1,6 +1,6 @@
-use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
 use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const APP_NAME: &str = "WaDesk";
@@ -26,16 +26,17 @@ impl AppPaths {
     pub fn for_profile(profile_id: &str) -> Self {
         let base_dir = std::env::var("APPDATA")
             .map(PathBuf::from)
-            .or_else(|_| {
-                std::env::var("HOME").map(|h| PathBuf::from(h).join(".config"))
-            })
+            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|_| PathBuf::from("."));
         let config_dir = base_dir.join(APP_NAME);
 
         let user_data_dir = if profile_id == DEFAULT_PROFILE_ID {
             config_dir.join("UserData")
         } else {
-            config_dir.join("profiles").join(profile_id).join("UserData")
+            config_dir
+                .join("profiles")
+                .join(profile_id)
+                .join("UserData")
         };
 
         let (discovery_file, token_file) = if profile_id == DEFAULT_PROFILE_ID {
@@ -258,4 +259,3 @@ impl UserPreferences {
         self.skipped_version = Some(version.to_string());
     }
 }
-

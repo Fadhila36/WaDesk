@@ -1,5 +1,5 @@
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, SetProcessInformation, ProcessPowerThrottling,
+    GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
 };
 

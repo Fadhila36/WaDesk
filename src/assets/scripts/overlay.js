@@ -1,10 +1,13 @@
 // Account switcher overlay UI in Shadow DOM with Rename & Delete capabilities
 (function () {
     var CSS = `
-        /* Floating button disembunyikan agar layar WhatsApp bersih */
-        .wadesk-fab {
-            display: none !important;
-        }
+        * { box-sizing: border-box; }
+        button { background: transparent; border: 0; font: inherit; }
+        dialog { margin: 0; padding: 0; border: 0; width: 100vw; height: 100vh; max-width: none; max-height: none; }
+        dialog::backdrop { background: transparent; }
+        .wadesk-panel { max-height: 92vh; overflow: auto; }
+        .wadesk-row-left { text-align: left; cursor: inherit; padding: 0; }
+        .wadesk-row.active .wadesk-row-name::after { content: ' · Aktif'; color: #45d9b0; }
         .wadesk-backdrop {
             position: fixed; inset: 0; background: rgba(0, 0, 0, 0.55);
             backdrop-filter: blur(6px); z-index: 999998; display: none;
@@ -98,7 +101,8 @@
         style.textContent = CSS;
         root.appendChild(style);
 
-        var backdrop = document.createElement('div');
+        var backdrop = document.createElement('dialog');
+        backdrop.setAttribute('aria-label', 'Ganti akun');
         backdrop.className = 'wadesk-backdrop';
 
         var panel = document.createElement('div');
@@ -106,21 +110,31 @@
         panel.innerHTML = `
             <div class="wadesk-hdr-row">
                 <span class="wadesk-hdr">⚡ WaDesk Multi-Akun</span>
-                <span class="wadesk-close" id="wadesk-close-btn">&times;</span>
+                <button class="wadesk-close" id="wadesk-close-btn" aria-label="Tutup">&times;</button>
             </div>
             <div class="wadesk-account-list" id="wadesk-account-list"></div>
             <div class="wadesk-sep"></div>
-            <div class="wadesk-act" id="wadesk-add-btn">+ Tambah Akun Baru</div>
+            <button class="wadesk-act" id="wadesk-add-btn">+ Tambah Akun Baru</button>
         `;
 
         function openModal() {
             backdrop.classList.add('show');
+            if (!backdrop.open) backdrop.showModal();
             refresh();
         }
 
         function closeModal() {
             backdrop.classList.remove('show');
+            backdrop.close();
         }
+        backdrop.addEventListener('cancel', closeModal);
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && backdrop.open && !window.wadeskUpdateOpen) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                closeModal();
+            }
+        }, true);
 
         backdrop.addEventListener('click', function(e) {
             if (e.target === backdrop) {
@@ -167,10 +181,16 @@
                 var row = document.createElement('div');
                 row.className = 'wadesk-row' + (acct.id === currentId ? ' active' : '');
 
-                var leftDiv = document.createElement('div');
+                var leftDiv = document.createElement('button');
                 leftDiv.className = 'wadesk-row-left';
-                leftDiv.innerHTML = (acct.id === currentId ? '<div class="wadesk-dot"></div>' : '<div style="width:8px"></div>') +
-                    '<span class="wadesk-row-name" title="' + acct.name + '">' + acct.name + '</span>';
+                leftDiv.disabled = acct.id === currentId;
+                var dot = document.createElement('span');
+                dot.className = 'wadesk-dot';
+                dot.style.visibility = leftDiv.disabled ? 'visible' : 'hidden';
+                var label = document.createElement('span');
+                label.className = 'wadesk-row-name';
+                label.title = label.textContent = acct.name;
+                leftDiv.append(dot, label);
 
                 var actionsDiv = document.createElement('div');
                 actionsDiv.className = 'wadesk-row-actions';
@@ -192,7 +212,7 @@
                 actionsDiv.appendChild(renameBtn);
 
                 // Tombol Hapus (Hanya untuk non-default)
-                if (acct.id !== 'default') {
+                if (acct.id !== 'default' && acct.id !== currentId) {
                     var deleteBtn = document.createElement('button');
                     deleteBtn.className = 'wadesk-icon-btn delete';
                     deleteBtn.title = 'Hapus akun ini';
@@ -244,12 +264,7 @@
         });
 
         window.addEventListener('online', function () {
-            offlineBanner.classList.add('connected');
-            var span = offlineBanner.querySelector('span');
-            if (span) span.innerText = '✅ Terhubung kembali. Memperbarui halaman...';
-            setTimeout(function () {
-                window.location.reload();
-            }, 1000);
+            offlineBanner.classList.remove('show');
         });
 
         // Global In-App Keyboard Shortcuts
@@ -261,12 +276,9 @@
                 return;
             }
 
-            // Ctrl+Shift+P: Toggle Privacy Blur
-            if (e.ctrlKey && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+            if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'a') {
                 e.preventDefault();
-                if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                    window.chrome.webview.postMessage({ type: 'toggle_privacy' });
-                }
+                openModal();
                 return;
             }
 

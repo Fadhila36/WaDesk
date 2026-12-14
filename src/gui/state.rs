@@ -1,10 +1,10 @@
-use std::path::Path;
-use serde::{Deserialize, Serialize};
 use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, SetWindowPlacement, GetWindowRect, IsZoomed,
-    SW_MAXIMIZE, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    GetWindowPlacement, GetWindowRect, IsZoomed, SetWindowPlacement, SW_MAXIMIZE, SW_SHOWNORMAL,
+    WINDOWPLACEMENT,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

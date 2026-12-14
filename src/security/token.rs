@@ -1,7 +1,7 @@
-use std::path::Path;
-use rand::RngCore;
-use subtle::ConstantTimeEq;
 use crate::error::Result;
+use rand::RngCore;
+use std::path::Path;
+use subtle::ConstantTimeEq;
 
 pub struct TokenManager;
 
@@ -22,8 +22,8 @@ impl TokenManager {
 
     #[cfg(windows)]
     pub fn dpapi_encrypt(data: &[u8]) -> Result<Vec<u8>> {
-        use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
         use windows::core::PCWSTR;
+        use windows::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
 
         let mut in_blob = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
@@ -40,11 +40,16 @@ impl TokenManager {
                 None,
                 0,
                 &mut out_blob,
-            ).map_err(|e| crate::error::WaDeskError::Crypto(format!("CryptProtectData failed: {}", e)))?;
+            )
+            .map_err(|e| {
+                crate::error::WaDeskError::Crypto(format!("CryptProtectData failed: {}", e))
+            })?;
 
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let result = slice.to_vec();
-            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as *mut _));
+            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+                out_blob.pbData as *mut _,
+            ));
             Ok(result)
         }
     }
@@ -60,19 +65,15 @@ impl TokenManager {
         let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
         unsafe {
-            CryptUnprotectData(
-                &mut in_blob,
-                None,
-                None,
-                None,
-                None,
-                0,
-                &mut out_blob,
-            ).map_err(|e| crate::error::WaDeskError::Crypto(format!("CryptUnprotectData failed: {}", e)))?;
+            CryptUnprotectData(&mut in_blob, None, None, None, None, 0, &mut out_blob).map_err(
+                |e| crate::error::WaDeskError::Crypto(format!("CryptUnprotectData failed: {}", e)),
+            )?;
 
             let slice = std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize);
             let result = slice.to_vec();
-            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(out_blob.pbData as *mut _));
+            windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(
+                out_blob.pbData as *mut _,
+            ));
             Ok(result)
         }
     }

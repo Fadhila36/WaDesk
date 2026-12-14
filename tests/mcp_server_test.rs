@@ -14,7 +14,8 @@ fn test_discovery_file_format() {
     write_mcp_discovery(&discovery_path, url, token).expect("write discovery should succeed");
 
     let content = std::fs::read_to_string(&discovery_path).expect("read discovery should succeed");
-    let parsed: serde_json::Value = serde_json::from_str(&content).expect("parse discovery json should succeed");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&content).expect("parse discovery json should succeed");
 
     assert_eq!(parsed["url"], url);
     assert_eq!(parsed["token"], token);
@@ -35,8 +36,12 @@ async fn test_json_rpc_tools_list() {
     assert_eq!(resp.jsonrpc, "2.0");
     assert_eq!(resp.id, Some(json!(1)));
 
-    let result = resp.result.expect("result should be present for tools/list");
-    let tools = result["tools"].as_array().expect("tools array should be returned");
+    let result = resp
+        .result
+        .expect("result should be present for tools/list");
+    let tools = result["tools"]
+        .as_array()
+        .expect("tools array should be returned");
     assert!(tools.len() >= 6, "Must expose app_status, list_chats, open_chat, read_messages, conversation_summary, send_message");
 
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
@@ -46,10 +51,19 @@ async fn test_json_rpc_tools_list() {
     assert!(tool_names.contains(&"read_messages"));
 
     // Verify read_messages schema includes media parameters
-    let read_tool = tools.iter().find(|t| t["name"] == "read_messages").expect("read_messages must exist");
+    let read_tool = tools
+        .iter()
+        .find(|t| t["name"] == "read_messages")
+        .expect("read_messages must exist");
     let props = &read_tool["inputSchema"]["properties"];
-    assert!(props.get("include_media").is_some(), "read_messages must support include_media");
-    assert!(props.get("max_media_size").is_some(), "read_messages must support max_media_size");
+    assert!(
+        props.get("include_media").is_some(),
+        "read_messages must support include_media"
+    );
+    assert!(
+        props.get("max_media_size").is_some(),
+        "read_messages must support max_media_size"
+    );
 }
 
 #[tokio::test]
@@ -67,7 +81,9 @@ async fn test_json_rpc_tools_call_unknown_tool() {
     let resp = handle_json_rpc(req).await;
     assert_eq!(resp.id, Some(json!(2)));
     assert!(resp.result.is_none());
-    let err = resp.error.expect("error should be returned for unknown tool");
+    let err = resp
+        .error
+        .expect("error should be returned for unknown tool");
     assert_eq!(err.code, -32602);
     assert!(err.message.contains("Tool not found"));
 }
@@ -84,7 +100,10 @@ async fn test_json_rpc_tools_call_with_dispatcher() {
                 let text = args.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 Ok(json!({ "ok": true, "echo": text }))
             } else if name == "read_messages" {
-                let include_media = args.get("include_media").and_then(|v| v.as_bool()).unwrap_or(true);
+                let include_media = args
+                    .get("include_media")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
                 Ok(json!({
                     "chat": { "name": "Alice" },
                     "messages": [
@@ -202,7 +221,9 @@ async fn test_start_loopback_server_live() {
     };
 
     let token = "test_token_1234567890".to_string();
-    let handle = start_loopback_server(token.clone(), &paths).await.expect("server must start");
+    let handle = start_loopback_server(token.clone(), &paths)
+        .await
+        .expect("server must start");
     assert!(handle.port > 0);
 
     // Make an actual HTTP POST to /mcp

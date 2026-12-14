@@ -1,6 +1,6 @@
 # WaDesk
 
-WaDesk is a desktop client for WhatsApp Web built with Rust and Microsoft Edge WebView2 on Windows, with support for macOS and Linux.
+WaDesk is a desktop client for WhatsApp Web built with Rust and Microsoft Edge WebView2 on Windows, with a headless MCP server on macOS and Linux. Only Windows has the desktop UI and live WhatsApp chat tools. The headless server responds to initialization, tool discovery, and status requests until stopped with Ctrl+C.
 
 It provides native desktop windowing, system tray integration, multi-account isolation, and a local Model Context Protocol (MCP) server for AI assistants, packaged in an executable of approximately 1.1 MB.
 
@@ -14,7 +14,7 @@ It provides native desktop windowing, system tray integration, multi-account iso
 - **Background audio controls**: Integrates with the Windows WASAPI audio mixer under the name "WhatsApp" and can automatically mute audio when the window is hidden.
 
 ### Privacy and Desktop Usability
-- **Privacy blur modes**: Blur chat previews, contact names, or media until hovered. Includes an optional timer that blurs the window after 30 seconds of inactivity.
+- **Privacy blur modes**: Blur message text and chat previews, or blur media separately. Contact names remain visible. Automatic text blur starts after 30 seconds of inactivity by default. These display settings do not change MCP or webhook data.
 - **System tray integration**: Closes to the system tray, displays native balloon notifications for new incoming messages, and restores on single or double click.
 - **External link guard**: Opens chat links in your default web browser instead of navigating the WhatsApp session.
 - **Startup on boot**: Toggle Windows autostart directly from the system tray menu.
@@ -25,8 +25,8 @@ It provides native desktop windowing, system tray integration, multi-account iso
 
 ### Non-Disruptive Updates
 - **Background downloads**: Downloads installer packages in the background using temporary `.part` files without interrupting active calls or chats.
-- **Install on Exit**: Schedule pending updates to install silently when you close the application, preventing sudden restarts while drafting messages.
-- **Integrity verification**: Validates downloaded installers using SHA-256 checksums before execution.
+- **Install on Exit**: Select **Pasang Saat Keluar** to install when choosing **Keluar** from the tray. Closing the window hides it to the tray. Dismissing the update dialog leaves installation unscheduled unless previously requested.
+- **Integrity verification**: Checks the installer against its entry in SHA256SUMS.txt after download and again before launch. If a verified installer is unavailable, the dialog offers the release page.
 
 ---
 
@@ -110,10 +110,10 @@ curl.exe -X POST $config.url `
 | :--- | :--- | :--- |
 | `app_status` | Returns runtime state, active profile name, and connection status | None |
 | `list_chats` | Returns recent conversations, unread badges, and last messages | None |
-| `open_chat` | Navigates to a chat by contact name or phone number | `{"name": "Contact Name"}` |
+| `open_chat` | Opens a unique exact display name or displayed phone number | `{"name": "Contact Name"}` |
 | `read_messages` | Fetches recent messages including images, videos, audio, and documents | `{"limit": 50, "include_media": true, "max_media_size": 400}` |
 | `conversation_summary` | Retrieves conversation text, media statistics, and messages | `{"limit": 50, "include_media": true}` |
-| `send_message` | Sends a plain text message to the currently opened chat | `{"text": "Message content"}` |
+| `send_message` | Submits text to the active chat or an optional exact `chat` target | `{"text": "Message content"}` |
 | `export_chat` | Exports message history from the active chat including media | `{"limit": 100, "include_media": true}` |
 
 ### HTTP REST API (`/send`)
@@ -135,6 +135,8 @@ For scripts or third-party webhooks that do not use the JSON-RPC format, WaDesk 
   ```
 
 ---
+
+For automated sends, include the exact display name in the same request as the text. The agent rejects ambiguous visible matches, existing drafts and unconfirmed recipients. A successful submission means the composer cleared after the send action. Check the conversation before retrying a timeout or unconfirmed submission. Delivery receipts are not tracked.
 
 ## Data Storage
 
@@ -201,13 +203,16 @@ Download `WaDesk-<version>-macOS-Universal.dmg` (supports both Apple Silicon and
 ### Prerequisites
 - [Rust toolchain](https://rustup.rs/) (version 1.80 or newer)
 - On Windows: Windows 10/11 with the Microsoft Edge WebView2 runtime installed
-- On Linux: `libwebkit2gtk-4.1-dev` and standard build utilities
+- On Linux: standard build utilities for the headless server
 
 ### Compile
 
 ```bash
 # Run unit and integration tests
-cargo test
+cargo test --locked
+
+# Run the local DOM tests with Chrome and Python 3
+python tests/run_ui.py
 
 # Compile an optimized release binary
 cargo build --release

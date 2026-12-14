@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatItem {
@@ -117,10 +117,13 @@ pub async fn run_webhook_watcher_task(
             continue;
         }
 
-        if let Ok(val) = crate::server::mcp::dispatch_tool_call("list_chats", serde_json::json!({})).await {
+        if let Ok(val) =
+            crate::server::mcp::dispatch_tool_call("list_chats", serde_json::json!({})).await
+        {
             if let Ok(current_chats) = serde_json::from_value::<Vec<ChatItem>>(val) {
                 if let Some(ref base) = baseline {
-                    let events = detect_unread_changes(base, &current_chats, &account_name, &profile_id);
+                    let events =
+                        detect_unread_changes(base, &current_chats, &account_name, &profile_id);
                     for ev in &events {
                         for url in &cfg.urls {
                             send_webhook_event(&client, url, &secret, &profile_id, ev).await;

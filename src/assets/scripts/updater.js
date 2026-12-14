@@ -1,6 +1,9 @@
 // WaDesk In-App Professional Update Modal & Background Downloader UI
 (function () {
     var CSS = `
+        * { box-sizing: border-box; }
+        dialog { margin: 0; padding: 0; border: 0; width: 100vw; height: 100vh; max-width: none; max-height: none; }
+        dialog::backdrop { background: transparent; }
         .wadesk-update-backdrop {
             position: fixed; inset: 0;
             background: rgba(11, 20, 26, 0.75);
@@ -17,7 +20,10 @@
             opacity: 1;
         }
         .wadesk-update-modal {
-            width: 440px;
+            width: 520px;
+            max-height: 92vh;
+            overflow: auto;
+            overflow-wrap: anywhere;
             max-width: 90vw;
             background: #202c33;
             border: 1px solid rgba(134, 150, 160, 0.2);
@@ -50,14 +56,14 @@
         }
         .wadesk-subtext {
             font-size: 13px;
-            color: #8696a0;
+            color: #a9bdc8;
             margin: 0;
             line-height: 1.4;
         }
         .wadesk-close-btn {
             background: none;
             border: none;
-            color: #8696a0;
+            color: #a9bdc8;
             font-size: 18px;
             line-height: 1;
             cursor: pointer;
@@ -117,7 +123,7 @@
             display: flex;
             justify-content: space-between;
             font-size: 12px;
-            color: #8696a0;
+            color: #a9bdc8;
         }
         .wadesk-progress-track {
             height: 6px;
@@ -131,6 +137,8 @@
             background: #00a884;
             transition: width 0.2s ease;
         }
+        .wadesk-modal-ftr, .wadesk-ftr-left, .wadesk-ftr-right { flex-wrap: wrap; }
+        .wadesk-ftr-right { margin-left: auto; justify-content: flex-end; }
         .wadesk-modal-ftr {
             display: flex;
             align-items: center;
@@ -145,7 +153,7 @@
         }
         .wadesk-link-action {
             font-size: 12px;
-            color: #8696a0;
+            color: #a9bdc8;
             background: none;
             border: none;
             cursor: pointer;
@@ -240,7 +248,8 @@
         root.appendChild(toast);
 
         // Backdrop & Modal
-        var backdrop = document.createElement('div');
+        var backdrop = document.createElement('dialog');
+        backdrop.setAttribute('aria-labelledby','wadesk-title-text');
         backdrop.className = 'wadesk-update-backdrop';
 
         var modal = document.createElement('div');
@@ -259,7 +268,7 @@
                 <ul class="wadesk-changelog-list" id="wadesk-changelog-items"></ul>
             </div>
 
-            <div class="wadesk-progress-card" id="wadesk-progress-box">
+            <div class="wadesk-progress-card" id="wadesk-progress-box" role="status">
                 <div class="wadesk-progress-labels">
                     <span id="wadesk-progress-status">Mengunduh di latar belakang...</span>
                     <span id="wadesk-progress-percent">0%</span>
@@ -289,6 +298,14 @@
 
         var currentUpdateData = null;
         var restartTimer = null;
+        var primary = root.getElementById('wadesk-btn-download');
+        var later = root.getElementById('wadesk-btn-later');
+        var label = root.getElementById('wadesk-btn-text');
+        var progress = root.getElementById('wadesk-progress-box');
+        var toastTimer;
+        function post(type) {
+            window.chrome.webview.postMessage({type: type, version: currentUpdateData.latestVersion});
+        }
 
         function closeModal() {
             if (restartTimer) {
@@ -296,6 +313,8 @@
                 restartTimer = null;
             }
             backdrop.classList.remove('show');
+            backdrop.close();
+            window.wadeskUpdateOpen = false;
         }
 
         function showModal(data) {
@@ -330,13 +349,13 @@
 
             if (data.isReady) {
                 titleText.textContent = 'Pembaruan Siap Dipasang';
-                subText.textContent = 'Versi ' + data.latestVersion + ' telah diunduh di latar belakang. Anda dapat memasangnya saat aplikasi ditutup agar tidak mengganggu aktivitas Anda, atau mulai ulang sekarang.';
-                btnText.textContent = 'Mulai Ulang Sekarang';
+                subText.textContent = 'Versi ' + data.latestVersion + ' sudah diunduh dan diverifikasi. Pilih pasang sekarang atau saat Anda memilih Keluar di menu tray.';
+                btnText.textContent = 'Pasang Sekarang';
                 btnLater.textContent = 'Pasang Saat Keluar';
             } else {
                 titleText.textContent = 'Pembaruan Tersedia';
                 subText.textContent = 'Versi ' + data.latestVersion + ' kini tersedia (versi saat ini: ' + data.currentVersion + ').';
-                btnText.textContent = 'Unduh di Latar Belakang';
+                btnText.textContent = data.downloadUrl ? 'Unduh Pembaruan' : 'Buka Halaman Rilis';
                 btnLater.textContent = 'Nanti Saja';
             }
 
@@ -349,155 +368,72 @@
             btnLater.style.display = 'inline-flex';
 
             backdrop.classList.add('show');
+            window.wadeskUpdateOpen = true;
+            if (!backdrop.open) backdrop.showModal();
         }
 
-        root.getElementById('wadesk-btn-close').addEventListener('click', function () {
-            if (currentUpdateData && currentUpdateData.isReady) {
-                if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                    window.chrome.webview.postMessage({
-                        type: 'schedule_install_on_exit',
-                        version: currentUpdateData.latestVersion
-                    });
-                }
+        root.getElementById('wadesk-btn-close').addEventListener('click', closeModal);
+        backdrop.addEventListener('cancel', closeModal);
+        backdrop.addEventListener('click', function(e) {
+            if (e.target === backdrop) closeModal();
+        });
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && backdrop.open) {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                closeModal();
+            }
+        }, true);
+        later.addEventListener('click', function() {
+            if (restartTimer) {
+                showModal(currentUpdateData);
+                return;
+            }
+            if (currentUpdateData.isReady && !progress.classList.contains('show')) {
+                post('schedule_install_on_exit');
             }
             closeModal();
         });
-
-        root.getElementById('wadesk-btn-later').addEventListener('click', function () {
-            // Jika dalam mode hitung mundur Mulai Ulang, tombol ini berfungsi sebagai "Batal"
-            if (restartTimer) {
+        root.getElementById('wadesk-btn-snooze').addEventListener('click', function() {
+            post('snooze_update');
+            closeModal();
+            window.wadeskShowToast('Pengingat ditunda 24 jam.');
+        });
+        root.getElementById('wadesk-btn-skip').addEventListener('click', function() {
+            post('skip_update');
+            closeModal();
+            window.wadeskShowToast('Pembaruan v' + currentUpdateData.latestVersion + ' dilewati.');
+        });
+        primary.addEventListener('click', function() {
+            if (!currentUpdateData || primary.disabled) return;
+            if (!currentUpdateData.isReady && !currentUpdateData.downloadUrl) {
+                post('open_release');
+                closeModal();
+                return;
+            }
+            primary.disabled = true;
+            progress.classList.remove('show');
+            if (!currentUpdateData.isReady) {
+                later.textContent = 'Tutup';
+                window.wadeskUpdateProgress(0, 'Mengunduh pembaruan…');
+                post('download_update');
+                return;
+            }
+            var seconds = 2;
+            later.textContent = 'Batal';
+            label.textContent = 'Pasang dalam 2 detik';
+            restartTimer = setInterval(function() {
+                seconds--;
+                if (seconds) {
+                    label.textContent = 'Pasang dalam 1 detik';
+                    return;
+                }
                 clearInterval(restartTimer);
                 restartTimer = null;
-                root.getElementById('wadesk-btn-download').disabled = false;
-                root.getElementById('wadesk-btn-text').textContent = 'Mulai Ulang Sekarang';
-                root.getElementById('wadesk-btn-later').textContent = 'Pasang Saat Keluar';
-                window.wadeskShowToast('Mulai ulang dibatalkan.');
-                return;
-            }
-
-            if (currentUpdateData && currentUpdateData.isReady) {
-                if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                    window.chrome.webview.postMessage({
-                        type: 'schedule_install_on_exit',
-                        version: currentUpdateData.latestVersion
-                    });
-                }
-                closeModal();
-                window.wadeskShowToast('Pembaruan akan dipasang otomatis saat WaDesk ditutup. Anda dapat mengetik dengan aman.');
-            } else {
-                closeModal();
-            }
-        });
-
-        // Snooze 24 Jam
-        root.getElementById('wadesk-btn-snooze').addEventListener('click', function () {
-            closeModal();
-            if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                window.chrome.webview.postMessage({ type: 'snooze_update' });
-            }
-            window.wadeskShowToast('Pemberitahuan pembaruan ditunda 24 jam.');
-        });
-
-        // Skip Versi Ini
-        root.getElementById('wadesk-btn-skip').addEventListener('click', function () {
-            if (!currentUpdateData) return;
-            var ver = currentUpdateData.latestVersion;
-            closeModal();
-            if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                window.chrome.webview.postMessage({ type: 'skip_update', version: ver });
-            }
-            window.wadeskShowToast('Pembaruan v' + ver + ' dilewati.');
-        });
-
-        backdrop.addEventListener('click', function (e) {
-            if (e.target === backdrop) {
-                var progressBox = root.getElementById('wadesk-progress-box');
-                if (!progressBox.classList.contains('show')) {
-                    if (currentUpdateData && currentUpdateData.isReady) {
-                        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                            window.chrome.webview.postMessage({
-                                type: 'schedule_install_on_exit',
-                                version: currentUpdateData.latestVersion
-                            });
-                        }
-                    }
-                    closeModal();
-                }
-            }
-        });
-
-        // Tombol Escape menutup modal
-        document.addEventListener('keydown', function (e) {
-            if (e.key === 'Escape' && backdrop.classList.contains('show')) {
-                var progressBox = root.getElementById('wadesk-progress-box');
-                if (!progressBox.classList.contains('show')) {
-                    if (currentUpdateData && currentUpdateData.isReady) {
-                        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                            window.chrome.webview.postMessage({
-                                type: 'schedule_install_on_exit',
-                                version: currentUpdateData.latestVersion
-                            });
-                        }
-                    }
-                    closeModal();
-                }
-            }
-        });
-
-        root.getElementById('wadesk-btn-download').addEventListener('click', function () {
-            if (!currentUpdateData) return;
-
-            // Jika installer sudah di-preload di background, mulai hitung mundur 2 detik agar aman dan bisa dibatalkan
-            if (currentUpdateData.isReady) {
-                var secondsLeft = 2;
-                var btnDownload = root.getElementById('wadesk-btn-download');
-                var btnLater = root.getElementById('wadesk-btn-later');
-                var btnText = root.getElementById('wadesk-btn-text');
-
-                btnLater.textContent = 'Batal';
-                btnText.textContent = 'Menutup WaDesk (' + secondsLeft + 's)...';
-
-                restartTimer = setInterval(function () {
-                    secondsLeft -= 1;
-                    if (secondsLeft > 0) {
-                        btnText.textContent = 'Menutup WaDesk (' + secondsLeft + 's)...';
-                    } else {
-                        clearInterval(restartTimer);
-                        restartTimer = null;
-                        btnDownload.disabled = true;
-                        btnText.textContent = 'Memulai pemasangan...';
-
-                        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                            window.chrome.webview.postMessage({
-                                type: 'install_update',
-                                version: currentUpdateData.latestVersion
-                            });
-                        }
-
-                        // Safety fallback timeout: jika setelah 5 detik aplikasi belum keluar (misal ditolak Windows UAC)
-                        setTimeout(function () {
-                            btnDownload.disabled = false;
-                            btnText.textContent = 'Mulai Ulang Sekarang';
-                            btnLater.textContent = 'Pasang Saat Keluar';
-                        }, 5000);
-                    }
-                }, 1000);
-
-                return;
-            }
-
-            // Jika belum di-preload, jalankan download di background dengan progress
-            root.getElementById('wadesk-progress-box').classList.add('show');
-            root.getElementById('wadesk-btn-download').disabled = true;
-            root.getElementById('wadesk-btn-later').style.display = 'none';
-
-            if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                window.chrome.webview.postMessage({
-                    type: 'download_update',
-                    url: currentUpdateData.downloadUrl || currentUpdateData.releaseUrl,
-                    version: currentUpdateData.latestVersion
-                });
-            }
+                later.style.display = 'none';
+                label.textContent = 'Memulai pemasangan…';
+                post('install_update');
+            }, 1000);
         });
 
         // Global functions dipanggil dari Rust host
@@ -520,20 +456,23 @@
         };
 
         window.wadeskUpdateError = function (errorMsg) {
-            var statusEl = root.getElementById('wadesk-progress-status');
-            if (statusEl) statusEl.textContent = 'Gagal: ' + errorMsg;
-            var btnLater = root.getElementById('wadesk-btn-later');
-            if (btnLater) {
-                btnLater.style.display = 'inline-flex';
-                btnLater.textContent = 'Tutup';
+            if (!backdrop.open) {
+                window.wadeskShowToast(errorMsg);
+                return;
             }
+            window.wadeskUpdateProgress(0, errorMsg);
+            primary.disabled = false;
+            label.textContent = 'Coba Lagi';
+            later.style.display = 'inline-flex';
+            later.textContent = 'Tutup';
         };
 
         window.wadeskShowToast = function (message) {
             var textEl = root.getElementById('wadesk-toast-text');
             if (textEl) textEl.textContent = message;
             toast.classList.add('show');
-            setTimeout(function () {
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(function () {
                 toast.classList.remove('show');
             }, 3500);
         };

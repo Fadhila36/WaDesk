@@ -23,7 +23,9 @@ fn test_window_state_roundtrip() {
     state.height = 800;
     state.maximized = true;
 
-    state.save(&state_file).expect("save window state should succeed");
+    state
+        .save(&state_file)
+        .expect("save window state should succeed");
 
     let loaded = WindowState::load_or_default(&state_file);
     assert_eq!(loaded.x, Some(150));

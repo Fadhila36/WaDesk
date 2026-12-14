@@ -1,8 +1,8 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -27,14 +27,57 @@ pub fn set_global_tool_dispatcher(dispatcher: ToolDispatcherFn) {
     }
 }
 
+// One WebView per process. Hold the same lock across selection and submission.
+static CHAT_OP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn dispatch_tool_call(name: &str, args: Value) -> Result<Value, String> {
+    let _guard = if matches!(name, "open_chat" | "send_message") {
+        Some(CHAT_OP.lock().await)
+    } else {
+        None
+    };
+    if name == "send_message" {
+        if args["text"].as_str().unwrap_or_default().trim().is_empty() {
+            return Err("text required".into());
+        }
+        if let Some(chat) = args.get("chat") {
+            let target = chat.as_str().unwrap_or_default().trim();
+            if target.is_empty() {
+                return Err("chat required".into());
+            }
+            let selected = dispatch("open_chat", json!({"name":target})).await?;
+            if selected["name"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase()
+                != target.to_lowercase()
+            {
+                return Err("Selected chat does not match recipient".into());
+            }
+        }
+    }
+    dispatch(name, args).await
+}
+
+async fn dispatch(name: &str, args: Value) -> Result<Value, String> {
     let dispatcher = {
         let lock = GLOBAL_DISPATCHER.read().map_err(|e| e.to_string())?;
         lock.clone()
     };
 
     if let Some(disp) = dispatcher {
-        disp(name.to_string(), args).await
+        let value = disp(name.to_string(), args).await?;
+        if let Some(error) = value.get("error").and_then(Value::as_str) {
+            return Err(error.to_owned());
+        }
+        if name == "open_chat" && value["opened"] != true {
+            return Err("Chat could not be opened".into());
+        }
+        if name == "send_message" && value["ok"] != true {
+            return Err("Message submission unconfirmed".into());
+        }
+        Ok(value)
     } else {
         match name {
             "app_status" => Ok(json!({
@@ -80,7 +123,7 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "serverInfo": {
                     "name": "wadesk",
-                    "version": "1.0.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 },
                 "capabilities": {
                     "tools": {}
@@ -118,9 +161,9 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "limit": { "type": "integer", "default": 50, "description": "Number of recent messages to return" },
+                                "limit": { "type": "integer", "minimum":1,"maximum":500,"default": 50, "description": "Number of recent messages to return" },
                                 "include_media": { "type": "boolean", "default": true, "description": "Include base64 thumbnail data URL for images and videos" },
-                                "max_media_size": { "type": "integer", "default": 400, "description": "Max width/height in px for thumbnail compression" }
+                                "max_media_size": { "type": "integer", "minimum":1,"maximum":1600,"default": 400, "description": "Max width/height in px for thumbnail compression" }
                             }
                         }
                     },
@@ -130,9 +173,9 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "limit": { "type": "integer", "default": 50, "description": "Number of recent messages to analyze" },
+                                "limit": { "type": "integer", "minimum":1,"maximum":500,"default": 50, "description": "Number of recent messages to analyze" },
                                 "include_media": { "type": "boolean", "default": true, "description": "Include base64 thumbnail data URL for images and videos" },
-                                "max_media_size": { "type": "integer", "default": 400, "description": "Max width/height in px for thumbnail compression" }
+                                "max_media_size": { "type": "integer", "minimum":1,"maximum":1600,"default": 400, "description": "Max width/height in px for thumbnail compression" }
                             }
                         }
                     },
@@ -141,7 +184,7 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                         "description": "Sends text message in the currently open conversation",
                         "inputSchema": {
                             "type": "object",
-                            "properties": { "text": { "type": "string" } },
+                            "properties": { "text": { "type": "string" }, "chat": { "type":"string","description":"Optional exact chat name to open and verify before sending" } },
                             "required": ["text"]
                         }
                     },
@@ -151,9 +194,9 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                         "inputSchema": {
                             "type": "object",
                             "properties": {
-                                "limit": { "type": "integer", "default": 50, "description": "Number of recent messages to export" },
+                                "limit": { "type": "integer", "minimum":1,"maximum":500,"default": 50, "description": "Number of recent messages to export" },
                                 "include_media": { "type": "boolean", "default": true, "description": "Include base64 thumbnail data URL for images and videos" },
-                                "max_media_size": { "type": "integer", "default": 400, "description": "Max width/height in px for thumbnail compression" }
+                                "max_media_size": { "type": "integer", "minimum":1,"maximum":1600,"default": 400, "description": "Max width/height in px for thumbnail compression" }
                             }
                         }
                     }
@@ -163,8 +206,14 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
         },
         "tools/call" => {
             let params = req.params.unwrap_or(Value::Null);
-            let tool_name = params.get("name").and_then(|n| n.as_str()).unwrap_or_default();
-            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
 
             if !VALID_TOOLS.contains(&tool_name) {
                 return JsonRpcResponse {
@@ -180,7 +229,8 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
 
             match dispatch_tool_call(tool_name, arguments).await {
                 Ok(val) => {
-                    let formatted = serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    let formatted =
+                        serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
                     JsonRpcResponse {
                         jsonrpc: "2.0".to_string(),
                         id: req.id,
@@ -196,22 +246,20 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
                         error: None,
                     }
                 }
-                Err(err_msg) => {
-                    JsonRpcResponse {
-                        jsonrpc: "2.0".to_string(),
-                        id: req.id,
-                        result: Some(json!({
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": err_msg
-                                }
-                            ],
-                            "isError": true
-                        })),
-                        error: None,
-                    }
-                }
+                Err(err_msg) => JsonRpcResponse {
+                    jsonrpc: "2.0".to_string(),
+                    id: req.id,
+                    result: Some(json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": err_msg
+                            }
+                        ],
+                        "isError": true
+                    })),
+                    error: None,
+                },
             }
         }
         _ => JsonRpcResponse {

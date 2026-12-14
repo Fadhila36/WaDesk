@@ -1,8 +1,8 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::oneshot;
 
 /// Pesan yang dikirim dari JavaScript via window.chrome.webview.postMessage ke host Rust
@@ -17,52 +17,34 @@ pub enum BridgeMessage {
         icon: String,
     },
     #[serde(rename = "privacy_toggle")]
-    PrivacyToggle {
-        enabled: bool,
-    },
+    PrivacyToggle { enabled: bool },
     #[serde(rename = "agent_reply")]
-    AgentReply {
-        id: String,
-        result: Value,
-    },
+    AgentReply { id: String, result: Value },
     #[serde(rename = "get_accounts")]
     GetAccounts,
     #[serde(rename = "add_account")]
-    AddAccount {
-        name: String,
-    },
+    AddAccount { name: String },
     #[serde(rename = "switch_account")]
-    SwitchAccount {
-        id: String,
-    },
+    SwitchAccount { id: String },
     #[serde(rename = "rename_account")]
-    RenameAccount {
-        id: String,
-        name: String,
-    },
+    RenameAccount { id: String, name: String },
     #[serde(rename = "remove_account")]
-    RemoveAccount {
-        id: String,
-    },
+    RemoveAccount { id: String },
     #[serde(rename = "download_update")]
     DownloadUpdate {
+        // Older UI versions included a URL. Downloads use the release metadata.
+        #[serde(default)]
         url: String,
         version: String,
     },
     #[serde(rename = "snooze_update")]
     SnoozeUpdate,
     #[serde(rename = "skip_update")]
-    SkipUpdate {
-        version: String,
-    },
+    SkipUpdate { version: String },
     #[serde(rename = "install_update")]
-    InstallUpdate {
-        version: String,
-    },
+    InstallUpdate { version: String },
     #[serde(rename = "schedule_install_on_exit")]
-    ScheduleInstallOnExit {
-        version: String,
-    },
+    ScheduleInstallOnExit { version: String },
 }
 
 /// Koordinator RPC asinkron antara async Tokio tasks dan WebView2 DOM Agent
@@ -91,11 +73,26 @@ impl RpcCoordinator {
         format!("wadesk_req_{}", val)
     }
 
-    pub fn register(&self, id: &str) -> oneshot::Receiver<Value> {
+    pub fn register(
+        &self,
+        id: &str,
+    ) -> impl std::future::Future<Output = Result<Value, oneshot::error::RecvError>> {
+        // Capture the guard even if the caller cancels before the first poll.
+        struct Pending(RpcCoordinator, String);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                self.0.pending.lock().unwrap().remove(&self.1);
+            }
+        }
+        let guard = Pending(self.clone(), id.to_owned());
         let (tx, rx) = oneshot::channel();
         let mut map = self.pending.lock().unwrap();
         map.insert(id.to_string(), tx);
-        rx
+        drop(map);
+        async move {
+            let _guard = guard;
+            rx.await
+        }
     }
 
     pub fn resolve(&self, id: &str, result: Value) -> bool {

@@ -8,10 +8,6 @@
     function getMediaThumbnail(imgEl, maxDim) {
         if (!imgEl) return null;
         try {
-            var src = imgEl.src || '';
-            if (src.indexOf('data:image') === 0 && src.length < 50000) {
-                return src;
-            }
             var canvas = document.createElement('canvas');
             var w = imgEl.naturalWidth || imgEl.width || 300;
             var h = imgEl.naturalHeight || imgEl.height || 300;
@@ -27,8 +23,8 @@
                     h = maxDim;
                 }
             }
-            canvas.width = w;
-            canvas.height = h;
+            canvas.width = Math.max(1, w);
+            canvas.height = Math.max(1, h);
             var ctx = canvas.getContext('2d');
             ctx.drawImage(imgEl, 0, 0, w, h);
             return canvas.toDataURL('image/jpeg', 0.7);
@@ -115,6 +111,33 @@
         return null;
     }
 
+    function chatRows() {
+        var rows = qa('[data-testid="cell-frame-container"]');
+        return rows.length ? rows : qa('#pane-side [role="listitem"], #pane-side [role="row"]');
+    }
+
+    function titleOf(el) {
+        return el ? (el.getAttribute('title') || el.textContent || '').trim() : '';
+    }
+
+    function activeChat() {
+        return titleOf(q('#main header [data-testid="conversation-info-header-chat-title"]') ||
+            q('#main header span[title]') || q('header [data-testid="conversation-info-header-chat-title"]'));
+    }
+
+    function composerBox() {
+        return q('#main footer div[contenteditable="true"]') || q('[data-testid="conversation-compose-box-input"]');
+    }
+
+    async function waitFor(check, ms) {
+        var end = Date.now() + ms;
+        do {
+            if (check()) return true;
+            await new Promise(function(resolve) { setTimeout(resolve, 50); });
+        } while (Date.now() < end);
+        return false;
+    }
+
     var AGENT = {
         app_status: function() {
             var composer = q('footer div[contenteditable="true"]') || q('[data-testid="conversation-compose-box-input"]');
@@ -126,7 +149,7 @@
         },
 
         list_chats: function() {
-            var rows = qa('[data-testid="cell-frame-container"]') || qa('#pane-side div[role="listitem"]');
+            var rows = chatRows();
             var result = [];
 
             rows.forEach(function(r) {
@@ -155,35 +178,48 @@
             return result;
         },
 
-        open_chat: function(args) {
-            var target = (args.name || '').toLowerCase().trim();
+        open_chat: async function(args) {
+            var target = String(args.name || '').trim().toLowerCase();
             if (!target) return { opened: false, error: 'name required' };
 
-            var rows = qa('[data-testid="cell-frame-container"]');
-            for (var i = 0; i < rows.length; i++) {
-                var nameEl = q('[data-testid="cell-frame-title"] span', rows[i]);
-                var name = nameEl ? (nameEl.getAttribute('title') || nameEl.textContent || '').toLowerCase().trim() : '';
-                if (name === target || name.indexOf(target) !== -1) {
-                    rows[i].click();
-                    return { opened: true, name: name };
+            function matches() {
+                return chatRows().filter(function(row) {
+                    var el = q('[data-testid="cell-frame-title"] span', row) || q('span[title]', row);
+                    return titleOf(el).toLowerCase() === target;
+                });
+            }
+            var rows = matches();
+            if (!rows.length) {
+                var search = q('[data-testid="chat-list-search"] [contenteditable="true"]') ||
+                    q('div[contenteditable="true"][data-tab="3"]');
+                if (search && !search.textContent.trim()) {
+                    search.focus();
+                    if (document.execCommand('insertText', false, args.name)) {
+                        await waitFor(function() { return matches().length > 0; }, 2500);
+                        rows = matches();
+                    }
                 }
             }
-
-            // Fallback: gunakan kolom pencarian WhatsApp Web
-            var searchBox = q('[data-testid="chat-list-search"]') || q('div[contenteditable="true"][data-tab="3"]');
-            if (searchBox) {
-                searchBox.focus();
-                document.execCommand('insertText', false, args.name);
-                return { opened: false, searched: true };
+            if (rows.length !== 1) {
+                return { opened: false, error: rows.length ? 'ambiguous chat name' : 'exact chat not found' };
             }
-
-            return { opened: false, error: 'chat not found' };
+            rows[0].click();
+            var ready = await waitFor(function() {
+                return activeChat().toLowerCase() === target && composerBox();
+            }, 3000);
+            return ready ? { opened: true, name: activeChat() } :
+                { opened: false, error: 'active chat could not be confirmed' };
         },
 
         read_messages: function(args) {
-            var limit = (args && args.limit) || 50;
+            var limit = args.limit ?? 50;
+            var size = args.max_media_size ?? 400;
+            if (!Number.isInteger(limit) || limit < 1 || limit > 500 ||
+                !Number.isInteger(size) || size < 1 || size > 1600) {
+                throw new Error('Expected limit 1–500 and max_media_size 1–1600');
+            }
             var includeMedia = !args || args.include_media !== false;
-            var maxMediaSize = (args && args.max_media_size) || 400;
+            var maxMediaSize = size;
 
             var msgEls = qa('div.message-in, div.message-out');
             var slice = msgEls.slice(-limit);
@@ -223,12 +259,8 @@
                 };
             });
 
-            var headerTitle = q('header [data-testid="conversation-info-header-chat-title"]') || q('header span[title]');
-
             return {
-                chat: {
-                    name: headerTitle ? headerTitle.textContent : ''
-                },
+                chat: { name: activeChat() },
                 messages: messages
             };
         },
@@ -254,37 +286,36 @@
             };
         },
 
-        send_message: function(args) {
-            var text = args.text || '';
-            if (!text) return { ok: false, error: 'text required' };
-
-            var composer = q('footer div[contenteditable="true"]') || q('[data-testid="conversation-compose-box-input"]');
-            if (!composer) return { ok: false, error: 'composer not found, please open a chat first' };
-
-            composer.focus();
-            document.execCommand('insertText', false, text);
-
-            var sendBtn = q('footer button[data-testid="send"]') ||
-                          q('footer span[data-icon="send"]') ||
-                          q('footer span[data-testid="send"]') ||
-                          q('footer button[aria-label="Send"]') ||
-                          q('footer button[aria-label="Kirim"]');
-            if (sendBtn) {
-                var clickTarget = sendBtn.closest ? (sendBtn.closest('button') || sendBtn) : sendBtn;
-                clickTarget.click();
-                return { ok: true, sent: text };
+        send_message: async function(args) {
+            var text = args.text;
+            if (typeof text !== 'string' || !text.trim()) return { ok: false, error: 'text required' };
+            var target = String(args.chat ?? activeChat()).trim().toLowerCase();
+            var composer = composerBox();
+            function unchanged() {
+                return target && activeChat().toLowerCase() === target && composerBox() === composer;
             }
-
-            // Fallback tekan Enter
-            var enterEvent = new KeyboardEvent('keydown', {
-                key: 'Enter',
-                code: 'Enter',
-                keyCode: 13,
-                which: 13,
-                bubbles: true
-            });
-            composer.dispatchEvent(enterEvent);
-            return { ok: true, sent: text };
+            function content() {
+                return (composer.innerText || composer.textContent || '').replace(/\r\n/g, '\n').trim();
+            }
+            if (!composer || !unchanged()) return { ok: false, error: 'active chat not confirmed' };
+            if (content() || composer.querySelector('img')) return { ok: false, error: 'existing draft' };
+            composer.focus();
+            if (!unchanged() || !document.execCommand('insertText', false, text)) {
+                return { ok: false, error: 'cannot insert text' };
+            }
+            var button;
+            await waitFor(function() {
+                button = q('button[data-testid="send"], [data-icon="send"], [data-testid="send"], button[aria-label="Send"], button[aria-label="Kirim"]', composer.closest('footer') || composer.parentElement);
+                return button || !unchanged();
+            }, 1000);
+            if (!button || !unchanged() || content() !== text.replace(/\r\n/g, '\n').trim()) {
+                return { ok: false, error: 'chat or draft changed, or send button unavailable' };
+            }
+            (button.closest('button') || button).click();
+            if (!await waitFor(function() { return unchanged() && !content(); }, 2000)) {
+                return { ok: false, error: 'submission unconfirmed, check chat before retrying' };
+            }
+            return { ok: true, status: 'submitted', chat: activeChat() };
         },
 
         export_chat: function(args) {
@@ -293,14 +324,14 @@
     };
 
     window.wadeskAgent = {
-        call: function(id, fn, argsJson) {
+        call: async function(id, fn, argsJson) {
             var args = {};
             try { args = JSON.parse(argsJson); } catch(e) {}
             var handler = AGENT[fn];
             var result = null;
             if (typeof handler === 'function') {
                 try {
-                    result = handler(args);
+                    result = await handler(args);
                 } catch(err) {
                     result = { error: err.message };
                 }

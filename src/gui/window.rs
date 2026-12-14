@@ -1,3 +1,10 @@
+use crate::config::UserPreferences;
+use crate::error::{Result, WaDeskError};
+use crate::gui::state::WindowState;
+use crate::gui::tray::{TrayIcon, WM_TRAYICON};
+use crate::webview::controller::WebViewHost;
+use crate::win32::dwm::set_dark_titlebar;
+use crate::win32::qos::set_eco_qos;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{w, PCWSTR};
@@ -7,24 +14,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW,
-    LoadIconW, PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, GWLP_USERDATA,
-    HICON, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, LoadIconW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
-    CS_HREDRAW, CS_VREDRAW, ICON_BIG, ICON_SMALL, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON,
-    WM_SIZE, WM_USER,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER,
+    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
-use crate::config::UserPreferences;
-use crate::error::{Result, WaDeskError};
-use crate::gui::tray::{TrayIcon, WM_TRAYICON};
-use crate::gui::state::WindowState;
-use crate::webview::controller::WebViewHost;
-use crate::win32::dwm::set_dark_titlebar;
-use crate::win32::qos::set_eco_qos;
 
 static PREFS: std::sync::Mutex<Option<UserPreferences>> = std::sync::Mutex::new(None);
 static PREFS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -122,7 +121,11 @@ impl AppWindow {
 
             let _ = RegisterClassExW(&wnd_class);
 
-            let wide_title: Vec<u16> = config.title.encode_utf16().chain(std::iter::once(0)).collect();
+            let wide_title: Vec<u16> = config
+                .title
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
 
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -137,11 +140,22 @@ impl AppWindow {
                 None,
                 instance,
                 None,
-            ).map_err(|e| WaDeskError::Win32(format!("CreateWindowExW failed: {}", e)))?;
+            )
+            .map_err(|e| WaDeskError::Win32(format!("CreateWindowExW failed: {}", e)))?;
 
             // Set big & small icon on window frame and taskbar
-            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(hicon.0 as isize));
-            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(hicon.0 as isize));
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_BIG as usize),
+                LPARAM(hicon.0 as isize),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                WPARAM(ICON_SMALL as usize),
+                LPARAM(hicon.0 as isize),
+            );
 
             set_dark_titlebar(hwnd);
             state.apply_to_hwnd(hwnd);
@@ -149,7 +163,7 @@ impl AppWindow {
             // Register desktop hotkeys
             let _ = RegisterHotKey(hwnd, HOTKEY_PRIVACY, MOD_CONTROL | MOD_SHIFT, 0x50); // Ctrl+Shift+P
             let _ = RegisterHotKey(hwnd, HOTKEY_OVERLAY, MOD_CONTROL | MOD_SHIFT, 0x41); // Ctrl+Shift+A
-            let _ = RegisterHotKey(hwnd, HOTKEY_MINIMIZE, MOD_CONTROL, 0x4D);            // Ctrl+M
+            let _ = RegisterHotKey(hwnd, HOTKEY_MINIMIZE, MOD_CONTROL, 0x4D); // Ctrl+M
 
             let tray = TrayIcon::new(hwnd, &config.title, hicon);
             let is_visible = Arc::new(AtomicBool::new(true));
@@ -169,7 +183,6 @@ impl AppWindow {
             let heap_ctrl = Box::into_raw(Box::new(webview.controller.clone()));
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, heap_ctrl as isize);
         }
-        apply_preferences_to_hwnd(self.hwnd);
         self.webview = Some(webview);
     }
 
@@ -179,8 +192,6 @@ impl AppWindow {
             set_eco_qos(false);
             self.is_visible.store(true, Ordering::SeqCst);
         }
-        // Auto-check pembaruan di latar belakang (senyap jika sudah terbaru)
-        crate::gui::updater::spawn_background_update_check(self.hwnd, true);
     }
 
     pub fn hide_to_tray(&self) {
@@ -243,29 +254,91 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, 2001, w!("Buka WaDesk"));
     let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
 
-    let p_flag = if prefs.privacy_blur { MF_CHECKED } else { MF_UNCHECKED };
-    let m_flag = if prefs.media_blur { MF_CHECKED } else { MF_UNCHECKED };
-    let a_flag = if prefs.auto_blur_inactive { MF_CHECKED } else { MF_UNCHECKED };
-    let mute_flag = if prefs.mute_on_minimize { MF_CHECKED } else { MF_UNCHECKED };
+    let p_flag = if prefs.privacy_blur {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let m_flag = if prefs.media_blur {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let a_flag = if prefs.auto_blur_inactive {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let mute_flag = if prefs.mute_on_minimize {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
 
-    let _ = InsertMenuW(menu, 2, MF_BYPOSITION | MF_STRING | p_flag, 2002, w!("Privacy Blur (Ctrl+Shift+P)"));
-    let _ = InsertMenuW(menu, 3, MF_BYPOSITION | MF_STRING | m_flag, 2005, w!("Media Blur (Hover to Reveal)"));
-    let _ = InsertMenuW(menu, 4, MF_BYPOSITION | MF_STRING | a_flag, 2006, w!("Auto-Blur saat Inaktif (30s)"));
-    let _ = InsertMenuW(menu, 5, MF_BYPOSITION | MF_STRING | mute_flag, 2007, w!("Mute Audio saat Minimized"));
+    let _ = InsertMenuW(
+        menu,
+        2,
+        MF_BYPOSITION | MF_STRING | p_flag,
+        2002,
+        w!("Privacy Blur (Ctrl+Shift+P)"),
+    );
+    let _ = InsertMenuW(
+        menu,
+        3,
+        MF_BYPOSITION | MF_STRING | m_flag,
+        2005,
+        w!("Media Blur (Hover to Reveal)"),
+    );
+    let _ = InsertMenuW(
+        menu,
+        4,
+        MF_BYPOSITION | MF_STRING | a_flag,
+        2006,
+        w!("Auto-Blur saat Inaktif (30s)"),
+    );
+    let _ = InsertMenuW(
+        menu,
+        5,
+        MF_BYPOSITION | MF_STRING | mute_flag,
+        2007,
+        w!("Mute Audio saat Minimized"),
+    );
 
     let autostart_on = crate::gui::autostart::is_autostart_enabled();
-    let auto_flag = if autostart_on { MF_CHECKED } else { MF_UNCHECKED };
-    let _ = InsertMenuW(menu, 6, MF_BYPOSITION | MF_STRING | auto_flag, 2009, w!("Mulai Otomatis saat Windows Menyala"));
+    let auto_flag = if autostart_on {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let _ = InsertMenuW(
+        menu,
+        6,
+        MF_BYPOSITION | MF_STRING | auto_flag,
+        2009,
+        w!("Mulai Otomatis saat Windows Menyala"),
+    );
 
     let _ = InsertMenuW(menu, 7, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = InsertMenuW(menu, 8, MF_BYPOSITION | MF_STRING, 2003, w!("Ganti Akun (Ctrl+Shift+A)"));
+    let _ = InsertMenuW(
+        menu,
+        8,
+        MF_BYPOSITION | MF_STRING,
+        2003,
+        w!("Ganti Akun (Ctrl+Shift+A)"),
+    );
     let update_title = if let Some(ready_ver) = crate::gui::updater::get_ready_update_version() {
         format!("⚡ Pasang Pembaruan v{} (Siap)\0", ready_ver)
     } else {
         "Cek Pembaruan...\0".to_string()
     };
     let wide_update: Vec<u16> = update_title.encode_utf16().collect();
-    let _ = InsertMenuW(menu, 9, MF_BYPOSITION | MF_STRING, 2008, PCWSTR(wide_update.as_ptr()));
+    let _ = InsertMenuW(
+        menu,
+        9,
+        MF_BYPOSITION | MF_STRING,
+        2008,
+        PCWSTR(wide_update.as_ptr()),
+    );
     let _ = InsertMenuW(menu, 10, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
     let _ = InsertMenuW(menu, 11, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
 
@@ -284,6 +357,14 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     );
     let _ = DestroyMenu(menu);
 
+    if matches!(cmd.0, 2003 | 2008) {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+        set_eco_qos(false);
+        if prefs.mute_on_minimize {
+            crate::win32::audio::set_audio_muted(false);
+        }
+    }
     match cmd.0 as u32 {
         2001 => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -306,7 +387,6 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             eval_script_on_hwnd(hwnd, "window.wadeskOverlay && window.wadeskOverlay.open();");
         }
         2004 => {
-            crate::gui::updater::execute_pending_install_on_exit();
             PostQuitMessage(0);
         }
         2005 => {
@@ -377,10 +457,16 @@ unsafe extern "system" fn wnd_proc(
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == WA_INACTIVE {
                 // Saat jendela kehilangan fokus (misal Alt+Tab ke aplikasi lain)
-                eval_script_on_hwnd(hwnd, "window.wadeskOnWindowBlur && window.wadeskOnWindowBlur();");
+                eval_script_on_hwnd(
+                    hwnd,
+                    "window.wadeskOnWindowBlur && window.wadeskOnWindowBlur();",
+                );
             } else {
                 // Saat jendela mendapatkan kembali fokus
-                eval_script_on_hwnd(hwnd, "window.wadeskOnWindowFocus && window.wadeskOnWindowFocus();");
+                eval_script_on_hwnd(
+                    hwnd,
+                    "window.wadeskOnWindowFocus && window.wadeskOnWindowFocus();",
+                );
             }
             LRESULT(0)
         }
@@ -418,7 +504,12 @@ unsafe extern "system" fn wnd_proc(
                     apply_preferences_to_hwnd(hwnd);
                 }
                 HOTKEY_OVERLAY => {
-                    eval_script_on_hwnd(hwnd, "window.wadeskOverlay && window.wadeskOverlay.open();");
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                    eval_script_on_hwnd(
+                        hwnd,
+                        "window.wadeskOverlay && window.wadeskOverlay.open();",
+                    );
                 }
                 HOTKEY_MINIMIZE => {
                     let _ = ShowWindow(hwnd, SW_HIDE);
@@ -459,7 +550,6 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
-            crate::gui::updater::execute_pending_install_on_exit();
             PostQuitMessage(0);
             LRESULT(0)
         }

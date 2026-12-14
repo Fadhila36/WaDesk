@@ -1,13 +1,13 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIF_INFO, NIIF_INFO,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, SetForegroundWindow,
-    TrackPopupMenu, HICON, HMENU, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, SetForegroundWindow, TrackPopupMenu,
+    HICON, HMENU, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
 };
 
 pub const WM_TRAYICON: u32 = 0x8000 + 1; // WM_APP + 1
@@ -85,8 +85,12 @@ impl TrayIcon {
         Self::show_balloon_static(self.hwnd, title, message);
     }
 
-
-    pub fn show_context_menu(&self, is_window_visible: bool, is_privacy_on: bool, is_autostart_on: bool) -> u32 {
+    pub fn show_context_menu(
+        &self,
+        is_window_visible: bool,
+        is_privacy_on: bool,
+        is_autostart_on: bool,
+    ) -> u32 {
         unsafe {
             let menu: HMENU = match CreatePopupMenu() {
                 Ok(m) => m,
@@ -99,27 +103,65 @@ impl TrayIcon {
                 "Show WaDesk\0"
             };
             let w_toggle: Vec<u16> = toggle_label.encode_utf16().collect();
-            let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_STRING, CMD_SHOW_HIDE as usize, PCWSTR(w_toggle.as_ptr()));
+            let _ = InsertMenuW(
+                menu,
+                0,
+                MF_BYPOSITION | MF_STRING,
+                CMD_SHOW_HIDE as usize,
+                PCWSTR(w_toggle.as_ptr()),
+            );
 
-            let privacy_state = if is_privacy_on { MF_CHECKED } else { MF_UNCHECKED };
+            let privacy_state = if is_privacy_on {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
             let privacy_flags = MF_BYPOSITION | MF_STRING | privacy_state;
             let w_privacy: Vec<u16> = "Privacy Blur Mode\0".encode_utf16().collect();
-            let _ = InsertMenuW(menu, 1, privacy_flags, CMD_PRIVACY_TOGGLE as usize, PCWSTR(w_privacy.as_ptr()));
+            let _ = InsertMenuW(
+                menu,
+                1,
+                privacy_flags,
+                CMD_PRIVACY_TOGGLE as usize,
+                PCWSTR(w_privacy.as_ptr()),
+            );
 
-            let autostart_state = if is_autostart_on { MF_CHECKED } else { MF_UNCHECKED };
+            let autostart_state = if is_autostart_on {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
             let autostart_flags = MF_BYPOSITION | MF_STRING | autostart_state;
             let w_autostart: Vec<u16> = "Start with Windows\0".encode_utf16().collect();
-            let _ = InsertMenuW(menu, 2, autostart_flags, CMD_AUTOSTART_TOGGLE as usize, PCWSTR(w_autostart.as_ptr()));
+            let _ = InsertMenuW(
+                menu,
+                2,
+                autostart_flags,
+                CMD_AUTOSTART_TOGGLE as usize,
+                PCWSTR(w_autostart.as_ptr()),
+            );
 
             let _ = InsertMenuW(menu, 3, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
 
             let w_update: Vec<u16> = "Check for Updates...\0".encode_utf16().collect();
-            let _ = InsertMenuW(menu, 4, MF_BYPOSITION | MF_STRING, CMD_CHECK_UPDATES as usize, PCWSTR(w_update.as_ptr()));
+            let _ = InsertMenuW(
+                menu,
+                4,
+                MF_BYPOSITION | MF_STRING,
+                CMD_CHECK_UPDATES as usize,
+                PCWSTR(w_update.as_ptr()),
+            );
 
             let _ = InsertMenuW(menu, 5, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
 
             let w_exit: Vec<u16> = "Exit\0".encode_utf16().collect();
-            let _ = InsertMenuW(menu, 6, MF_BYPOSITION | MF_STRING, CMD_EXIT as usize, PCWSTR(w_exit.as_ptr()));
+            let _ = InsertMenuW(
+                menu,
+                6,
+                MF_BYPOSITION | MF_STRING,
+                CMD_EXIT as usize,
+                PCWSTR(w_exit.as_ptr()),
+            );
 
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);

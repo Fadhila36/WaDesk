@@ -193,6 +193,19 @@ def sync_versions_across_codebase(version_str: str):
             f.write(new_cargo)
         print(f"Updated Cargo.toml to version {clean_ver}")
 
+    lock_path = os.path.join(root_dir, "Cargo.lock")
+    with open(lock_path, encoding="utf-8") as f:
+        lock = f.read()
+    lock, count = re.subn(
+        r'(?m)^(\[\[package\]\]\nname = "wadesk"\nversion = ")[^"]+"',
+        rf'\g<1>{clean_ver}"',
+        lock,
+    )
+    if count != 1:
+        raise ValueError("Expected a single WaDesk package in Cargo.lock")
+    with open(lock_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(lock)
+
     # 2. Update installer/windows/wadesk.iss
     iss_path = os.path.join(root_dir, "installer", "windows", "wadesk.iss")
     if os.path.exists(iss_path):

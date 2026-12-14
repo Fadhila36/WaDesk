@@ -2,7 +2,7 @@
 (function () {
     var CSS = `
         /* Message Text & Chat Content Privacy Blur */
-        /* Hanya mengaburkan teks pesan obrolan dan preview pesan terakhir, bukan nama atau avatar kontak */
+        html[data-wadesk-privacy="on"] [data-testid="cell-frame-secondary-title"],
         html[data-wadesk-privacy="on"] [data-testid="last-msg-status"],
         html[data-wadesk-privacy="on"] .message-in .selectable-text,
         html[data-wadesk-privacy="on"] .message-out .selectable-text,
@@ -13,6 +13,7 @@
             user-select: none !important;
         }
 
+        html[data-wadesk-privacy="on"][data-wadesk-reveal="hover"] [data-testid="cell-frame-secondary-title"]:hover,
         html[data-wadesk-privacy="on"][data-wadesk-reveal="hover"] [data-testid="last-msg-status"]:hover,
         html[data-wadesk-privacy="on"][data-wadesk-reveal="hover"] .message-in:hover .selectable-text,
         html[data-wadesk-privacy="on"][data-wadesk-reveal="hover"] .message-out:hover .selectable-text,
@@ -22,18 +23,8 @@
             user-select: text !important;
         }
 
-        /* Pastikan nama kontak di daftar chat, header chat, dan avatar TIDAK ter-blur sama sekali */
-        [data-testid="cell-frame-title"],
-        [data-testid="conversation-info-header"],
-        [data-testid="chat-title"],
-        [data-testid="avatar"],
-        img[alt*="avatar"],
-        img[src*="avatar"] {
-            filter: none !important;
-        }
-
         /* Media Blur (Hover-to-Reveal) */
-        html[data-wadesk-media-blur="on"] img:not([alt*="avatar"]):not([src*="avatar"]):not([data-testid="avatar"]),
+        html[data-wadesk-media-blur="on"] :is(.message-in, .message-out, [data-testid="msg-container"]) img:not(.emoji, .wa-emoji):not([alt*="avatar"]):not([src*="avatar"]):not([data-testid="avatar"]),
         html[data-wadesk-media-blur="on"] video,
         html[data-wadesk-media-blur="on"] [data-testid="image-thumb"],
         html[data-wadesk-media-blur="on"] [data-testid="video-thumb"],
@@ -42,7 +33,7 @@
             transition: filter 0.25s ease !important;
         }
 
-        html[data-wadesk-media-blur="on"] img:not([alt*="avatar"]):not([src*="avatar"]):not([data-testid="avatar"]):hover,
+        html[data-wadesk-media-blur="on"] :is(.message-in, .message-out, [data-testid="msg-container"]) img:not(.emoji, .wa-emoji):not([alt*="avatar"]):not([src*="avatar"]):not([data-testid="avatar"]):hover,
         html[data-wadesk-media-blur="on"] video:hover,
         html[data-wadesk-media-blur="on"] [data-testid="image-thumb"]:hover,
         html[data-wadesk-media-blur="on"] [data-testid="video-thumb"]:hover,
@@ -82,43 +73,58 @@
             }
         }
 
-        // Dipanggil saat jendela kehilangan fokus (Alt+Tab atau klik aplikasi lain)
-        function handleBlur() {
-            if (manualPrivacyActive) {
-                // Jika user mengaktifkan manual blur, pastikan tetap aktif
-                apply(true, 'hover');
-                return;
-            }
-            if (!autoBlurEnabled) return;
+        var focused = document.hasFocus();
+        var automatic = false;
+
+        function render() {
+            apply(manualPrivacyActive || automatic, focused && !automatic ? 'hover' : 'hard');
+        }
+
+        function armTimer() {
             resetAutoBlurTimer();
-            autoBlurTimer = setTimeout(function () {
-                apply(true, 'hover');
+            if (!autoBlurEnabled || automatic) return;
+            autoBlurTimer = setTimeout(function() {
+                automatic = true;
+                render();
             }, autoBlurSeconds * 1000);
         }
 
-        // Dipanggil saat jendela kembali fokus
-        function handleFocus() {
-            resetAutoBlurTimer();
-            if (manualPrivacyActive) {
-                // Manual privacy blur tetap menyala
-                apply(true, 'hover');
-            } else if (autoBlurEnabled) {
-                // Lepaskan auto-blur saat pengguna kembali aktif ke aplikasi
-                apply(false, 'hover');
+        function activity() {
+            if (!focused || !autoBlurEnabled) return;
+            if (automatic) {
+                automatic = false;
+                render();
             }
+            armTimer();
+        }
+
+        function handleBlur() {
+            if (focused) armTimer();
+            focused = false;
+            render();
+        }
+
+        function handleFocus() {
+            focused = true;
+            automatic = false;
+            render();
+            armTimer();
         }
 
         window.addEventListener('blur', handleBlur);
         window.addEventListener('focus', handleFocus);
-
-        // Bridge dipanggil langsung dari Win32 WM_ACTIVATE
+        ['pointermove','pointerdown','keydown','wheel'].forEach(function(type) {
+            window.addEventListener(type, activity, {passive:true, capture:true});
+        });
         window.wadeskOnWindowBlur = handleBlur;
         window.wadeskOnWindowFocus = handleFocus;
-
         window.wadeskSetAutoBlur = function (enabled, secs) {
+            var changed = autoBlurEnabled !== !!enabled || autoBlurSeconds !== secs;
             autoBlurEnabled = !!enabled;
-            if (secs && secs > 0) autoBlurSeconds = secs;
-            resetAutoBlurTimer();
+            if (secs > 0) autoBlurSeconds = secs;
+            if (!autoBlurEnabled) automatic = false;
+            render();
+            if (changed) armTimer();
         };
 
         window.wadeskSetMediaBlur = function (enabled) {
@@ -132,7 +138,7 @@
         window.wadeskPrivacy = {
             toggle: function () {
                 manualPrivacyActive = !manualPrivacyActive;
-                apply(manualPrivacyActive, 'hover');
+                render();
                 if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
                     window.chrome.webview.postMessage({ type: 'privacy_toggle', enabled: manualPrivacyActive });
                 }
@@ -140,18 +146,21 @@
             },
             set: function (on) {
                 manualPrivacyActive = !!on;
-                apply(manualPrivacyActive, 'hover');
+                render();
             }
         };
 
         // Pintasan keyboard Ctrl + Shift + P atau Ctrl + Shift + B untuk toggle privacy blur
         document.addEventListener('keydown', function (ev) {
-            if (!ev.ctrlKey || !ev.shiftKey) { return; }
+            if (ev.repeat || !ev.ctrlKey || !ev.shiftKey) { return; }
             if (ev.key !== 'P' && ev.key !== 'p' && ev.key !== 'B' && ev.key !== 'b') { return; }
             ev.preventDefault();
             ev.stopPropagation();
             window.wadeskPrivacy.toggle();
         }, true);
+        if (window === window.top && window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage({type:'ui_ready'});
+        }
     }
 
     if (document.readyState === 'loading') {

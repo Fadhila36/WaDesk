@@ -3,9 +3,7 @@
 #[cfg(windows)]
 mod windows_app {
     use std::env;
-    use wadesk::config::{
-        Account, AccountsManifest, AppPaths, DEFAULT_PROFILE_ID, APP_NAME,
-    };
+    use wadesk::config::{Account, AccountsManifest, AppPaths, APP_NAME, DEFAULT_PROFILE_ID};
     use wadesk::gui::state::WindowState;
     use wadesk::gui::window::{AppWindow, WindowConfig};
     use wadesk::security::token::TokenManager;
@@ -31,7 +29,9 @@ mod windows_app {
             }
         }
 
-        let start_minimized = args.iter().any(|a| a == "--minimized" || a == "-m" || a == "--tray");
+        let start_minimized = args
+            .iter()
+            .any(|a| a == "--minimized" || a == "-m" || a == "--tray");
 
         let mut i = 1;
         while i < args.len() {
@@ -61,9 +61,6 @@ mod windows_app {
         let paths = AppPaths::for_profile(&profile_id);
         paths.ensure_dirs()?;
 
-        // Catat akun ini sebagai akun terakhir yang aktif
-        manifest.set_last_active(&profile_id);
-
         let account = manifest.get(&profile_id).cloned().unwrap_or_else(|| {
             let new_acct = Account {
                 id: profile_id.clone(),
@@ -78,7 +75,8 @@ mod windows_app {
             manifest.add_or_update(new_acct.clone());
             new_acct
         });
-        let _ = manifest.save(&default_paths.accounts_file);
+        manifest.set_last_active(&profile_id);
+        manifest.save(&default_paths.accounts_file)?;
 
         let window_title = format!("{} - {}", APP_NAME, account.name);
 
@@ -105,7 +103,9 @@ mod windows_app {
             .build()?;
 
         rt.spawn(async move {
-            let _ = start_loopback_server(token, &paths_clone).await;
+            if let Err(err) = start_loopback_server(token, &paths_clone).await {
+                eprintln!("Cannot start MCP: {err}");
+            }
         });
 
         rt.spawn(async move {
@@ -114,7 +114,8 @@ mod windows_app {
                 token_clone,
                 profile_id_clone,
                 account_name_clone,
-            ).await;
+            )
+            .await;
         });
 
         // 5. GUI Window Creation & State Restoration
@@ -137,17 +138,22 @@ mod windows_app {
         )?;
 
         // 6. Attach active WebView2 instance to window & register MCP tool dispatcher
-        match wadesk::webview::controller::WebViewHost::create(window.hwnd, &paths.user_data_dir) {
+        match wadesk::webview::controller::WebViewHost::create(
+            window.hwnd,
+            &paths.user_data_dir,
+            &profile_id,
+        ) {
             Ok(webview) => {
                 let coordinator = webview.coordinator.clone();
                 let hwnd_val = window.hwnd.0 as isize;
-                wadesk::server::mcp::set_global_tool_dispatcher(std::sync::Arc::new(move |name, args| {
-                    let coord = coordinator.clone();
-                    Box::pin(async move {
-                        let req_id = coord.next_id();
-                        let rx = coord.register(&req_id);
-                        let script = format!(
-                            "(function() {{\
+                wadesk::server::mcp::set_global_tool_dispatcher(std::sync::Arc::new(
+                    move |name, args| {
+                        let coord = coordinator.clone();
+                        Box::pin(async move {
+                            let req_id = coord.next_id();
+                            let rx = coord.register(&req_id);
+                            let script = format!(
+                                "(function() {{\
                                 var id = {};\
                                 var fn = {};\
                                 var args = {};\
@@ -166,23 +172,29 @@ mod windows_app {
                                     }});\
                                 }}\
                             }})();",
-                            serde_json::to_string(&req_id).map_err(|e| e.to_string())?,
-                            serde_json::to_string(&name).map_err(|e| e.to_string())?,
-                            serde_json::to_string(&args.to_string()).map_err(|e| e.to_string())?
-                        );
-                        wadesk::gui::window::eval_script(windows::Win32::Foundation::HWND(hwnd_val as *mut _), &script);
-                        match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
-                            Ok(Ok(val)) => Ok(val),
-                            Ok(Err(_)) => Err("RPC channel closed".to_string()),
-                            Err(_) => Err("Agent RPC request timed out".to_string()),
-                        }
-                    })
-                }));
+                                serde_json::to_string(&req_id).map_err(|e| e.to_string())?,
+                                serde_json::to_string(&name).map_err(|e| e.to_string())?,
+                                serde_json::to_string(&args.to_string())
+                                    .map_err(|e| e.to_string())?
+                            );
+                            wadesk::gui::window::eval_script(
+                                windows::Win32::Foundation::HWND(hwnd_val as *mut _),
+                                &script,
+                            );
+                            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await
+                            {
+                                Ok(Ok(val)) => Ok(val),
+                                Ok(Err(_)) => Err("RPC channel closed".to_string()),
+                                Err(_) => Err("Agent RPC request timed out".to_string()),
+                            }
+                        })
+                    },
+                ));
 
                 window.attach_webview(webview);
             }
             Err(e) => {
-                eprintln!("Warning: Failed to initialize WebView2: {}", e);
+                return Err(e.into());
             }
         }
 
@@ -208,15 +220,23 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 fn main() -> anyhow::Result<()> {
-    println!("WaDesk v{} - Core Engine & MCP Server", env!("CARGO_PKG_VERSION"));
+    println!(
+        "WaDesk v{} - Core Engine & MCP Server",
+        env!("CARGO_PKG_VERSION")
+    );
     println!("Native desktop GUI is powered by WebView2 on Windows.");
     println!("Running in cross-platform headless server mode...");
     let paths = wadesk::config::AppPaths::for_profile(wadesk::config::DEFAULT_PROFILE_ID);
     paths.ensure_dirs()?;
     let token = wadesk::security::token::TokenManager::get_or_create_token(&paths.token_file)?;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
     rt.block_on(async move {
-        let _ = wadesk::server::start_loopback_server(token, &paths).await;
-    });
+        let server = wadesk::server::start_loopback_server(token, &paths).await?;
+        println!("Listening on http://{}/mcp", server.addr);
+        tokio::signal::ctrl_c().await?;
+        Ok::<(), anyhow::Error>(())
+    })?;
     Ok(())
 }

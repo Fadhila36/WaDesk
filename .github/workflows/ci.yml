@@ -10,6 +10,9 @@ on:
   pull_request:
     paths:
       - 'src/**'
+      - 'tests/**'
+      - '.github/scripts/**'
+      - '.github/workflows/ci.yml'
       - 'Cargo.*'
       - 'installer/**'
   workflow_dispatch:
@@ -48,7 +51,11 @@ jobs:
         shell: bash
         run: |
           git fetch --tags --force
-          VERSION=$(python3 .github/scripts/generate_version.py)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VERSION="$GITHUB_REF_NAME"
+          else
+            VERSION=$(python3 .github/scripts/generate_version.py)
+          fi
           CLEAN_VER="${VERSION#v}"
           echo "RESOLVED_TAG=$VERSION" >> $GITHUB_ENV
           echo "RESOLVED_VER=$CLEAN_VER" >> $GITHUB_ENV
@@ -57,6 +64,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: ${{ matrix.target }}
 
       - name: Rust Cache
@@ -64,11 +72,21 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Check formatting and lint
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets
+
+      - name: Test UI in headless Chrome
+        if: runner.os == 'Linux'
+        run: python3 tests/run_ui.py
+
       - name: Run Unit & Integration Tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose
 
       - name: Build Optimized Release Binary
-        run: cargo build --release --verbose
+        run: cargo build --locked --release --verbose
 
       # ----------------- WINDOWS PACKAGING -----------------
       - name: Package Windows Installer & Portable Zip
@@ -156,8 +174,8 @@ jobs:
           
           # 1. Add Apple Silicon target and cross-compile both architectures
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
           
           # 2. Build WaDesk.app bundle with Universal 2 (Fat) binary
           mkdir -p WaDesk.app/Contents/MacOS
@@ -286,7 +304,7 @@ jobs:
           python3 .github/scripts/generate_version.py --sync-versions "$CLEAN_VER"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml installer/windows/wadesk.iss installer/macos/Info.plist
+          git add Cargo.toml Cargo.lock installer/windows/wadesk.iss installer/macos/Info.plist
           if git diff --staged --quiet; then
             echo "Version files are already up-to-date."
           else
