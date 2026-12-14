@@ -612,11 +612,11 @@ async fn check_release(hwnd: HWND, silent: bool, requested: Option<&str>) -> any
             anyhow::bail!("Rilis tidak tersedia lagi.");
         }
         if !silent {
-            notice(
-                hwnd,
-                "wadeskShowToast",
-                "WaDesk sudah menggunakan versi terbaru.",
+            let message = format!(
+                "Versi berjalan: v{CURRENT_VERSION}\nTidak ada rilis lebih baru di GitHub."
             );
+            notice(hwnd, "wadeskShowToast", &message);
+            crate::gui::tray::TrayIcon::show_balloon_static(hwnd, "WaDesk sudah terbaru", &message);
         }
         return Ok(());
     };

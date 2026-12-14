@@ -335,8 +335,17 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         2008,
         PCWSTR(wide_update.as_ptr()),
     );
-    let _ = InsertMenuW(menu, 10, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = InsertMenuW(menu, 11, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
+    let about = format!("Tentang WaDesk (v{})\0", env!("CARGO_PKG_VERSION"));
+    let about: Vec<u16> = about.encode_utf16().collect();
+    let _ = InsertMenuW(
+        menu,
+        10,
+        MF_BYPOSITION | MF_STRING,
+        2010,
+        PCWSTR(about.as_ptr()),
+    );
+    let _ = InsertMenuW(menu, 11, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = InsertMenuW(menu, 12, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -353,7 +362,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     );
     let _ = DestroyMenu(menu);
 
-    if matches!(cmd.0, 2003 | 2008) {
+    if matches!(cmd.0, 2003 | 2008 | 2010) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
         set_eco_qos(false);
@@ -413,6 +422,20 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         }
         2008 => {
             crate::gui::updater::trigger_manual_update_or_install(hwnd);
+        }
+        2010 => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let text=format!("WaDesk\nVersi berjalan: v{}\n\nLokasi aplikasi:\n{}\n\nWhatsApp Web untuk Windows dengan Microsoft Edge WebView2.\n\nUntuk memeriksa rilis terbaru, pilih Cek Pembaruan di menu tray.",env!("CARGO_PKG_VERSION"),exe);
+            let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                hwnd,
+                PCWSTR(text.as_ptr()),
+                w!("Tentang WaDesk"),
+                windows::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+            );
         }
         2009 => {
             let curr = crate::gui::autostart::is_autostart_enabled();
