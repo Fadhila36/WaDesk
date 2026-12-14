@@ -215,6 +215,9 @@ mod windows_app {
 
 #[cfg(windows)]
 fn main() -> anyhow::Result<()> {
+    if wadesk::gui::updater::run_update_worker()? {
+        return Ok(());
+    }
     windows_app::run()
 }
 

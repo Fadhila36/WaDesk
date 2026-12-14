@@ -25,7 +25,7 @@ It provides native desktop windowing, system tray integration, multi-account iso
 
 ### Non-Disruptive Updates
 - **Background downloads**: Downloads installer packages in the background using temporary `.part` files without interrupting active calls or chats.
-- **Install on Exit**: Select **Pasang Saat Keluar** to install when choosing **Keluar** from the tray. Closing the window hides it to the tray. Dismissing the update dialog leaves installation unscheduled unless previously requested.
+- **Install on Exit**: Select **Pasang Saat Keluar** to install automatically when closing WhatsApp with **X** or choosing **Keluar** from the tray. Without a scheduled update, closing the window hides it to the tray. Dismissing the update dialog leaves installation unscheduled unless previously requested.
 - **Integrity verification**: Checks the installer against its entry in SHA256SUMS.txt after download and again before launch. If a verified installer is unavailable, the dialog offers the release page.
 
 ---

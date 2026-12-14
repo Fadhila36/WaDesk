@@ -326,11 +326,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         2003,
         w!("Ganti Akun (Ctrl+Shift+A)"),
     );
-    let update_title = if let Some(ready_ver) = crate::gui::updater::get_ready_update_version() {
-        format!("⚡ Pasang Pembaruan v{} (Siap)\0", ready_ver)
-    } else {
-        "Cek Pembaruan...\0".to_string()
-    };
+    let update_title = format!("{}\0", crate::gui::updater::tray_label());
     let wide_update: Vec<u16> = update_title.encode_utf16().collect();
     let _ = InsertMenuW(
         menu,
@@ -541,6 +537,9 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            if crate::gui::updater::install_scheduled_on_close(hwnd) {
+                return LRESULT(0);
+            }
             // Minimize to tray on close button click
             let _ = ShowWindow(hwnd, SW_HIDE);
             set_eco_qos(true);

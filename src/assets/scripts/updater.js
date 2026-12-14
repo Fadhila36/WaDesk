@@ -349,9 +349,9 @@
 
             if (data.isReady) {
                 titleText.textContent = 'Pembaruan Siap Dipasang';
-                subText.textContent = 'Versi ' + data.latestVersion + ' sudah diunduh dan diverifikasi. Pilih pasang sekarang atau saat Anda memilih Keluar di menu tray.';
+                subText.textContent = 'Versi ' + data.latestVersion + ' sudah diunduh dan diverifikasi. Pilih pasang sekarang atau saat Anda menutup WhatsApp dengan tombol X.';
                 btnText.textContent = 'Pasang Sekarang';
-                btnLater.textContent = 'Pasang Saat Keluar';
+                btnLater.textContent = 'Nanti (Pasang Saat Ditutup)';
             } else {
                 titleText.textContent = 'Pembaruan Tersedia';
                 subText.textContent = 'Versi ' + data.latestVersion + ' kini tersedia (versi saat ini: ' + data.currentVersion + ').';
@@ -372,16 +372,20 @@
             if (!backdrop.open) backdrop.showModal();
         }
 
-        root.getElementById('wadesk-btn-close').addEventListener('click', closeModal);
-        backdrop.addEventListener('cancel', closeModal);
+        function dismiss() {
+            if (currentUpdateData && !primary.disabled) post('snooze_update');
+            closeModal();
+        }
+        root.getElementById('wadesk-btn-close').addEventListener('click', dismiss);
+        backdrop.addEventListener('cancel', dismiss);
         backdrop.addEventListener('click', function(e) {
-            if (e.target === backdrop) closeModal();
+            if (e.target === backdrop) dismiss();
         });
         document.addEventListener('keydown', function(e) {
             if (e.key === 'Escape' && backdrop.open) {
                 e.preventDefault();
                 e.stopImmediatePropagation();
-                closeModal();
+                dismiss();
             }
         }, true);
         later.addEventListener('click', function() {
@@ -391,6 +395,9 @@
             }
             if (currentUpdateData.isReady && !progress.classList.contains('show')) {
                 post('schedule_install_on_exit');
+            }
+            if (progress.classList.contains('show') && primary.disabled) {
+                window.wadeskShowToast('Unduhan tetap berjalan. Lihat persentase di ikon tray atau menu pembaruan.');
             }
             closeModal();
         });
@@ -414,7 +421,7 @@
             primary.disabled = true;
             progress.classList.remove('show');
             if (!currentUpdateData.isReady) {
-                later.textContent = 'Tutup';
+                later.textContent = 'Sembunyikan ke Tray';
                 window.wadeskUpdateProgress(0, 'Mengunduh pembaruan…');
                 post('download_update');
                 return;
@@ -444,6 +451,10 @@
         window.wadeskUpdateProgress = function (percent, statusText) {
             var box = root.getElementById('wadesk-progress-box');
             if (box) box.classList.add('show');
+            primary.disabled = true;
+            label.textContent = 'Mengunduh…';
+            later.style.display = 'inline-flex';
+            later.textContent = 'Sembunyikan ke Tray';
 
             var bar = root.getElementById('wadesk-progress-bar');
             if (bar) bar.style.width = percent + '%';

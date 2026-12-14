@@ -25,6 +25,22 @@ pub struct TrayIcon {
 }
 
 impl TrayIcon {
+    pub fn set_tooltip(hwnd: HWND, text: &str) {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ID,
+            uFlags: NIF_TIP,
+            ..Default::default()
+        };
+        for (dest, src) in nid.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
+            *dest = src;
+        }
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+    }
+
     pub fn new(hwnd: HWND, title: &str, icon: HICON) -> Self {
         let mut nid = NOTIFYICONDATAW {
             cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,

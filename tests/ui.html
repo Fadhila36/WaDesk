@@ -72,10 +72,14 @@ document.addEventListener('DOMContentLoaded', async () => {
     await original.decode();
     const media = (await call('read_messages',{max_media_size:40})).messages[0].media;
     check(media?.data_url?.startsWith('data:'+media.mime_type+';'), 'thumbnail MIME');
-    const thumb = new Image();
-    thumb.src = media.data_url;
-    await thumb.decode();
-    check(thumb.naturalWidth === 40 && thumb.naturalHeight === 20, 'PNG dimensions respect thumbnail limit');
+    const jpeg = Uint8Array.from(atob(media.data_url.split(',')[1]),c=>c.charCodeAt(0));
+    let dimensions;
+    for (let i=2;i<jpeg.length-8;) {
+        const marker=jpeg[i+1], length=jpeg[i+2]*256+jpeg[i+3];
+        if (marker===0xc0 || marker===0xc2) { dimensions=[jpeg[i+7]*256+jpeg[i+8],jpeg[i+5]*256+jpeg[i+6]];break; }
+        i+=2+length;
+    }
+    check(dimensions?.[0]===40 && dimensions?.[1]===20,'PNG dimensions respect thumbnail limit');
     check(messages.some(m=>m.type==='ui_ready'), 'request saved settings on document load');
     window.wadeskSetAutoBlur(true,0.01);
     window.wadeskOnWindowBlur();
@@ -113,6 +117,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     window.wadeskShowUpdateModal({latestVersion:'2.0.1', isReady:false,downloadUrl:null});
     button('download').click();
     check(messages.at(-1).type==='open_release','missing installer opens release page');
+    window.wadeskShowUpdateModal({latestVersion:'2.0.1',isReady:false,downloadUrl:'https://example.invalid/setup'});
+    window.wadeskUpdateProgress(42,'Mengunduh pembaruan');
+    check(update.getElementById('wadesk-progress-percent').textContent==='42%' && button('download').disabled,'download progress visible and duplicate prevented');
+    button('later').click();
+    check(!update.querySelector('dialog').open,'download can be hidden');
+    window.wadeskShowUpdateModal({latestVersion:'2.0.1',isReady:true});
+    check(!button('download').disabled && !update.querySelector('.wadesk-progress-card.show'),'completed download offers installation');
     results.dataset.failures = String(fails);
 });
 </script>

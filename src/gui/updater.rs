@@ -20,6 +20,8 @@ static READY_UPDATE: Mutex<Option<(UpdateInfo, PathBuf)>> = Mutex::new(None);
 
 static PENDING_INSTALL_ON_EXIT: Mutex<Option<String>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
+static DOWNLOAD_PROGRESS: Mutex<Option<u64>> = Mutex::new(None);
+static ACTIVE_INFO: Mutex<Option<UpdateInfo>> = Mutex::new(None);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Deserialize)]
@@ -71,13 +73,46 @@ fn ready(version: &str) -> Option<(UpdateInfo, PathBuf)> {
         .cloned()
 }
 
+pub fn install_scheduled_on_close(hwnd: HWND) -> bool {
+    let version = PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
+    if let Some(version) = version {
+        execute_preloaded_installer(hwnd, &version);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn tray_label() -> String {
+    if let Some(percent) = *DOWNLOAD_PROGRESS.lock().unwrap() {
+        return format!("Mengunduh pembaruan {percent}% — lihat progres");
+    }
+    if let Some(version) = get_ready_update_version() {
+        return format!("Pasang pembaruan v{version}");
+    }
+    "Cek Pembaruan...".into()
+}
+
+fn progress(hwnd: HWND, percent: u64, status: &str) {
+    *DOWNLOAD_PROGRESS.lock().unwrap() = Some(percent);
+    crate::gui::tray::TrayIcon::set_tooltip(hwnd, &format!("WaDesk — {status} {percent}%"));
+    crate::gui::window::eval_script(
+        hwnd,
+        &format!(
+            "window.wadeskUpdateProgress?.({}, {});",
+            percent,
+            serde_json::json!(status)
+        ),
+    );
+}
+
 pub fn schedule_install_on_exit(hwnd: HWND, version: &str) {
     if ready(version).is_some() {
         *PENDING_INSTALL_ON_EXIT.lock().unwrap() = Some(version.to_owned());
         notice(
             hwnd,
             "wadeskShowToast",
-            "Pembaruan akan dipasang saat Anda memilih Keluar di menu tray.",
+            "Pembaruan akan dipasang otomatis saat Anda menutup WhatsApp dengan tombol X.",
         );
     } else {
         notice(
@@ -331,24 +366,73 @@ fn launch_ready(version: &str) -> anyhow::Result<()> {
         READY_UPDATE.lock().unwrap().take();
         anyhow::bail!("Checksum tidak cocok. Unduh ulang dari menu tray.");
     }
-    let wide_path: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
-    let status = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            w!("open"),
-            PCWSTR(wide_path.as_ptr()),
-            w!("/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    anyhow::ensure!(
-        status.0 as isize > 32,
-        "Windows gagal membuka pemasang ({}).",
-        status.0 as isize
-    );
+    let exe = std::env::current_exe()?;
+    let worker = path.with_extension("worker.exe");
+    std::fs::copy(&exe, &worker)?;
+    let log = path.with_extension("install.log");
+    let state = crate::config::AppPaths::for_profile("default")
+        .config_dir
+        .join("update-result.json");
+    std::fs::write(
+        &state,
+        serde_json::to_vec(
+            &serde_json::json!({"version":version,"status":"installing","log":log}),
+        )?,
+    )?;
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new(worker)
+        .arg("--apply-update")
+        .arg(std::process::id().to_string())
+        .arg(&path)
+        .arg(&exe)
+        .arg(&log)
+        .arg(&state)
+        .creation_flags(0x08000000)
+        .spawn()?;
     READY_UPDATE.lock().unwrap().take();
     Ok(())
+}
+
+// Runs from a separate copy so the installed executable can be replaced.
+pub fn run_update_worker() -> anyhow::Result<bool> {
+    let args: Vec<_> = std::env::args_os().collect();
+    if args.get(1).map_or(true, |a| a != "--apply-update") {
+        return Ok(false);
+    }
+    anyhow::ensure!(args.len() == 7, "Invalid updater arguments");
+    let pid = args[2].to_string_lossy().parse::<u32>()?;
+    unsafe {
+        use windows::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let result = WaitForSingleObject(process, 60000);
+            let _ = windows::Win32::Foundation::CloseHandle(process);
+            anyhow::ensure!(result.0 == 0, "WaDesk did not exit");
+        }
+    }
+    let destination = Path::new(&args[4])
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing install directory"))?;
+    let result = std::process::Command::new(&args[3])
+        .args([
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+        ])
+        .arg(format!("/DIR={}", destination.display()))
+        .arg(format!("/LOG={}", Path::new(&args[5]).display()))
+        .status();
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[6])?)?;
+    state["status"] = serde_json::json!(match &result {
+        Ok(code) if code.success() => "finished",
+        _ => "failed",
+    });
+    state["exitCode"] = serde_json::json!(result.as_ref().ok().and_then(|code| code.code()));
+    std::fs::write(&args[6], serde_json::to_vec(&state)?)?;
+    std::process::Command::new(&args[4]).spawn()?;
+    Ok(true)
 }
 
 // Called by the WebView message handler on the window thread.
@@ -361,12 +445,40 @@ pub fn execute_preloaded_installer(hwnd: HWND, version: &str) {
 }
 
 pub fn on_ui_ready(hwnd: HWND) {
+    let state = crate::config::AppPaths::for_profile("default")
+        .config_dir
+        .join("update-result.json");
+    if let Ok(bytes) = std::fs::read(&state) {
+        if let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            let target = result["version"].as_str().unwrap_or_default();
+            let message = if target == CURRENT_VERSION {
+                format!("Pembaruan selesai. WaDesk v{CURRENT_VERSION} sedang berjalan.")
+            } else {
+                format!("Pembaruan belum berhasil. Versi berjalan {CURRENT_VERSION}, target {target}. Log pemasangan: {}",result["log"].as_str().unwrap_or_default())
+            };
+            notice(hwnd, "wadeskShowToast", &message);
+            crate::gui::tray::TrayIcon::show_balloon_static(hwnd, "Status pembaruan", &message);
+            if target != CURRENT_VERSION {
+                snooze_update();
+            }
+            let _ = std::fs::remove_file(state);
+        }
+    }
     if !STARTED.swap(true, Ordering::SeqCst) {
         spawn_background_update_check(hwnd, true);
     }
 }
 
 pub fn trigger_manual_update_or_install(hwnd: HWND) {
+    let active = ACTIVE_INFO.lock().unwrap().clone();
+    if DOWNLOAD_PROGRESS.lock().unwrap().is_some() {
+        if let Some(info) = active {
+            show_update_modal(hwnd, &info, false);
+            let percent = DOWNLOAD_PROGRESS.lock().unwrap().unwrap_or(0);
+            progress(hwnd, percent, "Mengunduh pembaruan");
+        }
+        return;
+    }
     let cached = READY_UPDATE.lock().unwrap().clone();
     if let Some((info, path)) = cached {
         if path.is_file() {
@@ -411,19 +523,18 @@ async fn download(hwnd: HWND, info: &UpdateInfo, progress: bool) -> anyhow::Resu
             file.write_all(&chunk)?;
             bytes += chunk.len() as u64;
             if progress {
-                if let Some(size) = total.filter(|n| *n > 0) {
-                    let percent = (bytes * 100 / size).min(99);
-                    if percent > shown {
-                        shown = percent;
-                        crate::gui::window::eval_script(
-                            hwnd,
-                            &format!(
-                                "window.wadeskUpdateProgress?.({percent}, 'Mengunduh pembaruan…');"
-                            ),
-                        );
-                    }
+                let percent = total
+                    .filter(|n| *n > 0)
+                    .map(|n| (bytes * 100 / n).min(99))
+                    .unwrap_or(0);
+                if percent != shown {
+                    shown = percent;
+                    self::progress(hwnd, percent, "Mengunduh pembaruan");
                 }
             }
+        }
+        if progress {
+            self::progress(hwnd, 99, "Memverifikasi unduhan");
         }
         file.flush()?;
         drop(file);
@@ -516,8 +627,20 @@ async fn check_release(hwnd: HWND, silent: bool, requested: Option<&str>) -> any
         show_update_modal(hwnd, &info, false);
         return Ok(());
     }
-    match download(hwnd, &info, requested.is_some()).await {
+    *ACTIVE_INFO.lock().unwrap() = Some(info.clone());
+    show_update_modal(hwnd, &info, false);
+    progress(hwnd, 0, "Mengunduh pembaruan");
+    let downloaded = download(hwnd, &info, true).await;
+    *DOWNLOAD_PROGRESS.lock().unwrap() = None;
+    crate::gui::tray::TrayIcon::set_tooltip(hwnd, "WaDesk");
+    match downloaded {
         Ok(path) => {
+            crate::gui::tray::TrayIcon::set_tooltip(hwnd, "WaDesk — Pembaruan siap dipasang");
+            crate::gui::tray::TrayIcon::show_balloon_static(
+                hwnd,
+                "Pembaruan selesai",
+                "Pilih Pasang Sekarang atau Nanti di menu pembaruan.",
+            );
             if let Some((_, old)) = READY_UPDATE.lock().unwrap().replace((info.clone(), path)) {
                 let _ = std::fs::remove_file(old);
             }
@@ -534,6 +657,7 @@ async fn check_release(hwnd: HWND, silent: bool, requested: Option<&str>) -> any
         Err(err) if requested.is_none() => {
             eprintln!("Pre-download: {err}");
             show_update_modal(hwnd, &info, false);
+            notice(hwnd, "wadeskUpdateError", &err.to_string());
         }
         Err(err) => return Err(err),
     }
