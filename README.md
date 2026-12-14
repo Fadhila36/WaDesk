@@ -16,8 +16,16 @@ It provides native desktop windowing, system tray integration, multi-account iso
 ### Privacy and Desktop Usability
 - **Privacy blur modes**: Blur message text and chat previews, or blur media separately. Contact names remain visible. Automatic text blur starts after 30 seconds of inactivity by default. These display settings do not change MCP or webhook data.
 - **System tray integration**: Closes to the system tray, displays native balloon notifications for new incoming messages, and restores on single or double click.
-- **External link guard**: Opens chat links in your default web browser instead of navigating the WhatsApp session.
+- **External links** open in your default browser. WhatsApp Web can open its own windows inside WebView2.
 - **Startup on boot**: Toggle Windows autostart directly from the system tray menu.
+
+### Voice and video calls on Windows
+
+Open an individual chat and select **Call**, then **Voice** or **Video** when available. Allow microphone access when prompted. Video also needs camera access. If you want audio while the window is hidden, clear **Mute Audio saat Minimized** in the tray.
+
+Right-click the WaDesk tray icon and choose **Cek Panggilan** to check WebRTC, media API support and site permissions for the current profile. The check never activates a device or places a call. It cannot confirm that WhatsApp has enabled calling for that session.
+
+[WhatsApp documents a gradual rollout](https://faq.whatsapp.com/2092488194268012/?cms_platform=web). If the call menu still offers the Windows app, choose **Buka WhatsApp Web di Browser** in the tray. Your default browser uses its own session and may ask you to link the device.
 
 ### Multi-Account Profiles
 - **Isolated sessions**: Run multiple accounts simultaneously. Each profile stores cookies, local cache, and indexed databases in its own directory under `%APPDATA%\WaDesk\profiles\<id>`.
@@ -213,6 +221,9 @@ cargo test --locked
 
 # Run the local DOM tests with Chrome and Python 3
 python tests/run_ui.py
+
+# Optional Windows smoke test with an empty WebView2 profile and a network connection
+cargo test --locked --test webview_call_test -- --ignored --nocapture
 
 # Compile an optimized release binary
 cargo build --release

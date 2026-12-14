@@ -8,7 +8,7 @@ fn test_init_scripts_integrity() {
     assert_eq!(
         scripts.len(),
         5,
-        "Must produce user-agent/notification, overlay, privacy, agent, and updater scripts"
+        "Must produce notification, overlay, privacy, agent, and updater scripts"
     );
     for (i, script) in scripts.iter().enumerate() {
         assert!(!script.trim().is_empty(), "Script {} must not be empty", i);
@@ -27,4 +27,13 @@ fn test_init_scripts_integrity() {
     assert!(
         scripts[4].contains("wadeskShowUpdateModal") || scripts[4].contains("wadesk-update-modal")
     );
+}
+
+#[test]
+fn whatsapp_sees_the_runtime_browser_identity() {
+    let scripts = get_init_scripts(&Prefs::default()).join("\n");
+    for property in ["userAgent", "appVersion"] {
+        assert!(!scripts.contains(&format!("defineProperty(navigator, '{property}'")));
+    }
+    assert!(!scripts.contains("Chrome/133."));
 }

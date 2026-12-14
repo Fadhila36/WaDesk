@@ -326,11 +326,25 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         2003,
         w!("Ganti Akun (Ctrl+Shift+A)"),
     );
+    let _ = InsertMenuW(
+        menu,
+        9,
+        MF_BYPOSITION | MF_STRING,
+        2011,
+        w!("Cek Panggilan..."),
+    );
+    let _ = InsertMenuW(
+        menu,
+        10,
+        MF_BYPOSITION | MF_STRING,
+        2012,
+        w!("Buka WhatsApp Web di Browser"),
+    );
     let update_title = format!("{}\0", crate::gui::updater::tray_label());
     let wide_update: Vec<u16> = update_title.encode_utf16().collect();
     let _ = InsertMenuW(
         menu,
-        9,
+        11,
         MF_BYPOSITION | MF_STRING,
         2008,
         PCWSTR(wide_update.as_ptr()),
@@ -339,13 +353,13 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     let about: Vec<u16> = about.encode_utf16().collect();
     let _ = InsertMenuW(
         menu,
-        10,
+        12,
         MF_BYPOSITION | MF_STRING,
         2010,
         PCWSTR(about.as_ptr()),
     );
-    let _ = InsertMenuW(menu, 11, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = InsertMenuW(menu, 12, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
+    let _ = InsertMenuW(menu, 13, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = InsertMenuW(menu, 14, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -362,7 +376,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     );
     let _ = DestroyMenu(menu);
 
-    if matches!(cmd.0, 2003 | 2008 | 2010) {
+    if matches!(cmd.0, 2003 | 2008 | 2010 | 2011) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
         set_eco_qos(false);
@@ -422,6 +436,27 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         }
         2008 => {
             crate::gui::updater::trigger_manual_update_or_install(hwnd);
+        }
+        2011 => {
+            eval_script_on_hwnd(hwnd, include_str!("../assets/scripts/call_check.js"));
+        }
+        2012 => {
+            let url: Vec<_> = crate::config::APP_URL.encode_utf16().chain([0]).collect();
+            let result = windows::Win32::UI::Shell::ShellExecuteW(
+                hwnd,
+                w!("open"),
+                PCWSTR(url.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOW,
+            );
+            if result.0 as isize <= 32 {
+                TrayIcon::show_balloon_static(
+                    hwnd,
+                    "WaDesk",
+                    "Gagal membuka browser. Buka web.whatsapp.com secara manual.",
+                );
+            }
         }
         2010 => {
             let exe = std::env::current_exe()

@@ -1,4 +1,3 @@
-use crate::config::USER_AGENT;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,30 +18,11 @@ impl Default for Prefs {
 }
 
 pub fn get_init_scripts(_prefs: &Prefs) -> Vec<String> {
-    let ua_override = format!(
-        r#"
-        (function() {{
-            Object.defineProperty(navigator, 'userAgent', {{ get: () => {} }});
-            Object.defineProperty(navigator, 'appVersion', {{ get: () => {} }});
-        }})();
-        "#,
-        serde_json::to_string(USER_AGENT).unwrap_or_default(),
-        serde_json::to_string(USER_AGENT).unwrap_or_default(),
-    );
-
-    let notification_js = include_str!("scripts/notification.js");
-    let full_notification_script = format!("{}\n{}", ua_override, notification_js);
-
-    let overlay_js = include_str!("scripts/overlay.js").to_string();
-    let privacy_js = include_str!("scripts/privacy.js").to_string();
-    let agent_js = include_str!("scripts/agent.js").to_string();
-    let updater_js = include_str!("scripts/updater.js").to_string();
-
     vec![
-        full_notification_script,
-        overlay_js,
-        privacy_js,
-        agent_js,
-        updater_js,
+        include_str!("scripts/notification.js").to_string(),
+        include_str!("scripts/overlay.js").to_string(),
+        include_str!("scripts/privacy.js").to_string(),
+        include_str!("scripts/agent.js").to_string(),
+        include_str!("scripts/updater.js").to_string(),
     ]
 }

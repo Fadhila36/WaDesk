@@ -6,7 +6,6 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const APP_NAME: &str = "WaDesk";
 pub const APP_URL: &str = "https://web.whatsapp.com";
 pub const DEFAULT_MCP_PORT: u16 = 5987;
-pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
 /// Struktur paths untuk file dan direktori runtime WaDesk
 #[derive(Debug, Clone)]

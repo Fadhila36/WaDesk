@@ -6,7 +6,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, GetAvailableCoreWebView2BrowserVersionString,
-    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2EnvironmentOptions, ICoreWebView2_19,
+    ICoreWebView2, ICoreWebView2Controller, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2NewWindowRequestedEventArgs3, ICoreWebView2_19,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
 };
 use webview2_com::{
@@ -21,7 +22,33 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, MessageBoxW, IDYES, MB_ICONWARNING, MB_SYSTEMMODAL, MB_YESNO, SW_SHOWNORMAL,
 };
 
-pub const WEBVIEW2_BROWSER_ARGS: &str = "--js-flags=--max-old-space-size=512 --renderer-process-limit=1 --process-per-site --disable-site-isolation-trials --disable-features=SitePerProcess,IsolateOrigins,OutOfProcessNetworkService,msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-background-networking --disable-component-update --no-first-run --disable-sync";
+#[derive(Debug, PartialEq)]
+enum Popup {
+    WebView,
+    External(reqwest::Url),
+    Block,
+}
+
+fn route_popup(source: &str, target: &str) -> Popup {
+    let is_whatsapp = |url: &reqwest::Url| {
+        url.origin().ascii_serialization() == crate::config::APP_URL
+            && url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
+    };
+    let trusted = reqwest::Url::parse(source).is_ok_and(|url| is_whatsapp(&url));
+    // Calls may create an empty window before populating it via window.opener.
+    if trusted && matches!(target, "" | "about:blank") {
+        return Popup::WebView;
+    }
+    match reqwest::Url::parse(target) {
+        Ok(url) if trusted && is_whatsapp(&url) => Popup::WebView,
+        Ok(url) if matches!(url.scheme(), "https" | "http" | "mailto" | "tel") => {
+            Popup::External(url)
+        }
+        _ => Popup::Block,
+    }
+}
 
 /// Deteksi runtime WebView2; jika tidak ditemukan, tampilkan prompt dialog untuk mengunduh installer resmi.
 pub fn ensure_webview2_installed() -> Result<()> {
@@ -77,11 +104,9 @@ impl WebViewHost {
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
         let coordinator = RpcCoordinator::new();
 
-        let options = CoreWebView2EnvironmentOptions::default();
-        unsafe {
-            options.set_additional_browser_arguments(WEBVIEW2_BROWSER_ARGS.to_string());
-        }
-        let env_options: ICoreWebView2EnvironmentOptions = options.into();
+        // Keep the runtime defaults for renderer processes, isolation and networking.
+        let env_options: ICoreWebView2EnvironmentOptions =
+            CoreWebView2EnvironmentOptions::default().into();
 
         let data_dir_str = user_data_dir.to_string_lossy().to_string();
         let wide_data_dir: Vec<u16> = data_dir_str
@@ -154,34 +179,42 @@ impl WebViewHost {
                 .map_err(|e| WaDeskError::WebView2(format!("Failed to get CoreWebView2: {}", e)))?
         };
 
-        // 2. Navigation Guard: Buka link eksternal di browser default Windows
+        // 2. Keep WhatsApp popups attached to their opener and WebView2 profile.
         let new_window_handler =
-            NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| {
-                if let Some(args) = args {
-                    let mut uri = PWSTR(std::ptr::null_mut());
-                    if unsafe { args.Uri(&mut uri) }.is_ok() {
-                        let uri_pwstr = webview2_com::CoTaskMemPWSTR::from(uri);
-                        let url_str = uri_pwstr.to_string();
-                        let _ = unsafe { args.SetHandled(true) };
-                        let wide_url: Vec<u16> =
-                            url_str.encode_utf16().chain(std::iter::once(0)).collect();
-                        unsafe {
-                            let _ = ShellExecuteW(
-                                HWND(std::ptr::null_mut()),
-                                w!("open"),
-                                PCWSTR(wide_url.as_ptr()),
-                                PCWSTR::null(),
-                                PCWSTR::null(),
-                                SW_SHOWNORMAL,
-                            );
-                        }
+            NewWindowRequestedEventHandler::create(Box::new(move |_sender, args| unsafe {
+                let Some(args) = args else { return Ok(()) };
+                args.SetHandled(true)?;
+                let mut uri = PWSTR::null();
+                args.Uri(&mut uri)?;
+                let target = webview2_com::CoTaskMemPWSTR::from(uri).to_string();
+                let mut source = PWSTR::null();
+                let _ = args
+                    .cast::<ICoreWebView2NewWindowRequestedEventArgs3>()
+                    .and_then(|event| event.OriginalSourceFrameInfo())
+                    .and_then(|frame| frame.Source(&mut source));
+                let source = webview2_com::CoTaskMemPWSTR::from(source).to_string();
+                match route_popup(&source, &target) {
+                    Popup::WebView => args.SetHandled(false)?,
+                    Popup::External(url) => {
+                        let wide_url: Vec<_> = url.as_str().encode_utf16().chain([0]).collect();
+                        let _ = ShellExecuteW(
+                            HWND::default(),
+                            w!("open"),
+                            PCWSTR(wide_url.as_ptr()),
+                            PCWSTR::null(),
+                            PCWSTR::null(),
+                            SW_SHOWNORMAL,
+                        );
                     }
+                    Popup::Block => {}
                 }
                 Ok(())
             }));
         let mut new_window_token = windows::Win32::System::WinRT::EventRegistrationToken::default();
         unsafe {
-            let _ = webview.add_NewWindowRequested(&new_window_handler, &mut new_window_token);
+            webview
+                .add_NewWindowRequested(&new_window_handler, &mut new_window_token)
+                .map_err(|e| WaDeskError::WebView2(format!("Popup handler failed: {e}")))?;
         }
 
         // Leave camera, microphone and notification prompts to WebView2.
@@ -541,5 +574,39 @@ impl WebViewHost {
                 "Agent RPC request timed out".to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_whatsapp_popups_in_the_original_webview_profile() {
+        let source = "https://web.whatsapp.com/chat";
+        for url in [
+            "",
+            "about:blank",
+            "https://web.whatsapp.com:443/call?video=1",
+        ] {
+            assert_eq!(route_popup(source, url), Popup::WebView);
+        }
+        for url in [
+            "https://web.whatsapp.com.example.org/",
+            "https://web.whatsapp.com@other.org/",
+            "http://web.whatsapp.com",
+            "https://web.whatsapp.com:444",
+            "https://example.org/",
+        ] {
+            assert!(matches!(route_popup(source, url), Popup::External(_)));
+        }
+        for url in ["file:///C:/a.exe", "javascript:void(0)", "invalid"] {
+            assert_eq!(route_popup(source, url), Popup::Block);
+        }
+        assert_eq!(
+            route_popup("https://other.org", "about:blank"),
+            Popup::Block
+        );
+        assert_ne!(route_popup("", source), Popup::WebView);
     }
 }
