@@ -241,3 +241,15 @@ The resulting binary will be located at `target/release/wadesk.exe` (or `target/
 This project is licensed under either the MIT License or the Apache License 2.0.
 
 WaDesk is an independent open-source project and is not affiliated with, sponsored by, or endorsed by WhatsApp LLC, Meta Platforms, Inc., or Microsoft Corporation.
+
+### Eksperimen klien native
+
+Branch `feature/native-client` menyediakan model state awal di belakang fitur Cargo
+`native-experiment`. Modul ini belum terhubung ke WhatsApp dan tidak menyediakan UI,
+pairing, pengiriman pesan, penyimpanan, MCP, atau webhook. Jalur WebView tetap menjadi
+backend produksi. Uji model dengan `cargo test --locked --features native-experiment --lib`.
+
+Untuk klien native yang dapat digunakan, diperlukan adapter protokol yang dipelihara,
+pengelolaan sesi dan kunci per akun, sinkronisasi serta penyimpanan pesan, UI native,
+dan pengujian kompatibilitas MCP dan webhook. Dependency protokol dan aset pihak ketiga
+harus ditinjau lisensinya secara terpisah sebelum dipakai.
