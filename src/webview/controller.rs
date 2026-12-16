@@ -104,9 +104,14 @@ impl WebViewHost {
         let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
         let coordinator = RpcCoordinator::new();
 
-        // Keep the runtime defaults for renderer processes, isolation and networking.
+        // Limit the browser's ordinary disk cache per profile; site storage is separate.
         let env_options: ICoreWebView2EnvironmentOptions =
             CoreWebView2EnvironmentOptions::default().into();
+        unsafe {
+            env_options
+                .SetAdditionalBrowserArguments(w!("--disk-cache-size=104857600"))
+                .map_err(|e| WaDeskError::WebView2(format!("Cache configuration failed: {}", e)))?;
+        }
 
         let data_dir_str = user_data_dir.to_string_lossy().to_string();
         let wide_data_dir: Vec<u16> = data_dir_str
@@ -244,7 +249,9 @@ impl WebViewHost {
                                     .and_then(|t| t.as_str())
                                     .unwrap_or("WhatsApp");
                                 let body = val.get("body").and_then(|b| b.as_str()).unwrap_or("");
-                                if crate::gui::window::get_preferences().privacy_blur
+                                let prefs = crate::gui::window::get_preferences();
+                                if prefs.privacy_blur
+                                    || prefs.hide_notification_content
                                     || val["private"] == true
                                 {
                                     crate::gui::tray::TrayIcon::show_balloon_static(
@@ -253,8 +260,19 @@ impl WebViewHost {
                                         "Pesan baru",
                                     );
                                 } else {
+                                    let paths = crate::config::AppPaths::for_profile(&current_id);
+                                    let manifest = crate::config::AccountsManifest::load_or_default(
+                                        &paths.accounts_file,
+                                    );
+                                    let account = manifest
+                                        .get(&current_id)
+                                        .map(|a| a.name.as_str())
+                                        .unwrap_or("WaDesk");
+                                    let notification_title = format!("{} — {}", account, title);
                                     crate::gui::tray::TrayIcon::show_balloon_static(
-                                        hwnd, title, body,
+                                        hwnd,
+                                        &notification_title,
+                                        body,
                                     );
                                 }
                             }

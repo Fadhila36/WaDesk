@@ -7,7 +7,7 @@ use crate::win32::dwm::set_dark_titlebar;
 use crate::win32::qos::set_eco_qos;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,6 +24,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER,
     WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
+
+static CACHE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn init_cache_dir(path: &std::path::Path) {
+    *CACHE_DIR.lock().unwrap() = Some(path.to_path_buf());
+}
 
 static PREFS: std::sync::Mutex<Option<UserPreferences>> = std::sync::Mutex::new(None);
 static PREFS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -184,6 +190,10 @@ impl AppWindow {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, heap_ctrl as isize);
         }
         self.webview = Some(webview);
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SetTimer(self.hwnd, 501, 3_600_000, None);
+            check_cache_schedule(self.hwnd);
+        }
     }
 
     pub fn show(&self) {
@@ -241,6 +251,99 @@ pub fn eval_script(hwnd: HWND, script: &str) {
 
 unsafe fn eval_script_on_hwnd(hwnd: HWND, script: &str) {
     eval_script(hwnd, script);
+}
+
+unsafe fn clear_web_cache(hwnd: HWND, notify: bool, site_cache: bool) {
+    use webview2_com::ClearBrowsingDataCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller, ICoreWebView2Profile2, ICoreWebView2_13,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
+    };
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if ptr != 0 {
+        let controller = &*(ptr as *const ICoreWebView2Controller);
+        let result = controller
+            .CoreWebView2()
+            .and_then(|w| w.cast::<ICoreWebView2_13>())
+            .and_then(|w| w.Profile())
+            .and_then(|p| p.cast::<ICoreWebView2Profile2>());
+        if let Ok(profile) = result {
+            let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
+                if result.is_ok() && !site_cache {
+                    if let Some(path) = CACHE_DIR.lock().unwrap().clone() {
+                        let _ = std::fs::write(
+                            path.join("wadesk-cache-cleaned"),
+                            format!("{}", now_secs()),
+                        );
+                    }
+                }
+                if !notify {
+                    return Ok(());
+                }
+                let message = if result.is_ok() {
+                    "Cache web berhasil dibersihkan."
+                } else {
+                    "Cache web gagal dibersihkan."
+                };
+                let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+                let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    hwnd,
+                    PCWSTR(message.as_ptr()),
+                    w!("WaDesk"),
+                    Default::default(),
+                );
+                Ok(())
+            }));
+            let _ = profile.ClearBrowsingData(
+                if site_cache {
+                    COREWEBVIEW2_BROWSING_DATA_KINDS_CACHE_STORAGE
+                } else {
+                    COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE
+                },
+                &handler,
+            );
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn directory_size(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| {
+            let Ok(t) = e.file_type() else {
+                return 0;
+            };
+            if t.is_symlink() {
+                0
+            } else if t.is_dir() {
+                directory_size(&e.path())
+            } else {
+                e.metadata().map(|m| m.len()).unwrap_or(0)
+            }
+        })
+        .sum()
+}
+unsafe fn check_cache_schedule(hwnd: HWND) {
+    let Some(path) = CACHE_DIR.lock().unwrap().clone() else {
+        return;
+    };
+    let last = std::fs::read_to_string(path.join("wadesk-cache-cleaned"))
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    if now_secs().saturating_sub(last) >= 86_400 {
+        clear_web_cache(hwnd, false, false);
+    }
 }
 
 unsafe fn show_tray_popup_menu(hwnd: HWND) {
@@ -361,6 +464,41 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     let _ = InsertMenuW(menu, 13, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
     let _ = InsertMenuW(menu, 14, MF_BYPOSITION | MF_STRING, 2004, w!("Keluar"));
 
+    let notification_flag = if prefs.hide_notification_content {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
+    let _ = InsertMenuW(
+        menu,
+        6,
+        MF_BYPOSITION | MF_STRING | notification_flag,
+        2013,
+        w!("Sembunyikan Isi Notifikasi"),
+    );
+    let _ = InsertMenuW(
+        menu,
+        7,
+        MF_BYPOSITION | MF_STRING,
+        2014,
+        w!("Bersihkan Cache Web"),
+    );
+    let _ = InsertMenuW(
+        menu,
+        8,
+        MF_BYPOSITION | MF_STRING,
+        2015,
+        w!("Ekspor Chat Terbuka..."),
+    );
+
+    let _ = InsertMenuW(
+        menu,
+        9,
+        MF_BYPOSITION | MF_STRING,
+        2016,
+        w!("Bersihkan Cache WhatsApp..."),
+    );
+
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
@@ -376,7 +514,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     );
     let _ = DestroyMenu(menu);
 
-    if matches!(cmd.0, 2003 | 2008 | 2010 | 2011) {
+    if matches!(cmd.0, 2003 | 2008 | 2010 | 2011 | 2015) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(hwnd);
         set_eco_qos(false);
@@ -385,6 +523,43 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         }
     }
     match cmd.0 as u32 {
+        2015 => eval_script_on_hwnd(
+            hwnd,
+            "window.wadeskAgent && window.wadeskAgent.exportVisible();",
+        ),
+        2014 => clear_web_cache(hwnd, true, false),
+        2016 => {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                MessageBoxW, IDYES, MB_ICONWARNING, MB_YESNO,
+            };
+            let size = CACHE_DIR
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|p| {
+                    directory_size(
+                        &p.join("EBWebView")
+                            .join("Default")
+                            .join("Service Worker")
+                            .join("CacheStorage"),
+                    )
+                })
+                .unwrap_or(0);
+            let msg = format!("Cache WhatsApp profil ini sekitar {:.1} MB. Bersihkan? Data dapat diunduh ulang dan WhatsApp mungkin perlu dimuat ulang. Cookies dan IndexedDB tidak dipilih.\0", size as f64 / 1048576.0);
+            let wide: Vec<u16> = msg.encode_utf16().collect();
+            if MessageBoxW(
+                hwnd,
+                PCWSTR(wide.as_ptr()),
+                w!("Bersihkan Cache WhatsApp"),
+                MB_YESNO | MB_ICONWARNING,
+            ) == IDYES
+            {
+                clear_web_cache(hwnd, true, true);
+            }
+        }
+        2013 => {
+            update_preferences(|p| p.hide_notification_content = !p.hide_notification_content);
+        }
         2001 => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
@@ -507,6 +682,10 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == 501 => {
+            check_cache_schedule(hwnd);
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == WA_INACTIVE {
@@ -579,12 +758,18 @@ unsafe extern "system" fn wnd_proc(
         WM_TRAYICON => {
             let evt = (lparam.0 & 0xFFFF) as u32;
             match evt {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK | 0x405 => {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                     let _ = SetForegroundWindow(hwnd);
                     set_eco_qos(false);
                     if get_preferences().mute_on_minimize {
                         crate::win32::audio::set_audio_muted(false);
+                    }
+                    if evt == 0x405 {
+                        eval_script_on_hwnd(
+                            hwnd,
+                            "window.wadeskNotificationClick && window.wadeskNotificationClick();",
+                        );
                     }
                 }
                 WM_RBUTTONUP => {

@@ -196,6 +196,8 @@ pub struct UserPreferences {
     pub auto_blur_timeout_secs: u64,
     pub media_blur: bool,
     #[serde(default)]
+    pub hide_notification_content: bool,
+    #[serde(default)]
     pub snooze_until: Option<u64>,
     #[serde(default)]
     pub skipped_version: Option<String>,
@@ -209,6 +211,7 @@ impl Default for UserPreferences {
             auto_blur_inactive: true,
             auto_blur_timeout_secs: 30,
             media_blur: false,
+            hide_notification_content: false,
             snooze_until: None,
             skipped_version: None,
         }

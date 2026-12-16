@@ -324,6 +324,23 @@
     };
 
     window.wadeskAgent = {
+        exportVisible: function() {
+            var data = AGENT.read_messages({ limit: 500, include_media: false });
+            if (!data.chat.name || !data.messages.length) {
+                alert('Buka percakapan yang memiliki pesan terlebih dahulu.');
+                return;
+            }
+            if (!confirm('Ekspor ' + data.messages.length + ' pesan yang saat ini dimuat? Media dan pesan yang belum dimuat tidak disertakan.')) return;
+            var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement('a');
+            link.href = url;
+            link.download = 'wadesk-chat.json';
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 60000);
+        },
         call: async function(id, fn, argsJson) {
             var args = {};
             try { args = JSON.parse(argsJson); } catch(e) {}

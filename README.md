@@ -16,6 +16,9 @@ It provides native desktop windowing, system tray integration, multi-account iso
 ### Privacy and Desktop Usability
 - **Privacy blur modes**: Blur message text and chat previews, or blur media separately. Contact names remain visible. Automatic text blur starts after 30 seconds of inactivity by default. These display settings do not change MCP or webhook data.
 - **System tray integration**: Closes to the system tray, displays native balloon notifications for new incoming messages, and restores on single or double click.
+- **Notification privacy**: Select **Sembunyikan Isi Notifikasi** in the tray menu to hide sender names and message content in notifications independently of privacy blur.
+- **Storage**: WebView2 is configured with a 100 MiB disk-cache target per profile. Disk cache is cleared when due at startup and checked hourly; the last successful cleanup is tracked per profile. Select **Bersihkan Cache Web** to clear it manually. **Bersihkan Cache WhatsApp** shows the active profile's Cache Storage size and asks before clearing it. Cookies and IndexedDB are not targeted; cached resources may be downloaded again and total storage can exceed the disk-cache target.
+- **Manual export**: Open a chat and select **Ekspor Chat Terbuka** in the tray to download JSON containing up to 500 messages currently loaded in the page. Media files and unloaded history are not included.
 - **External links** open in your default browser. WhatsApp Web can open its own windows inside WebView2.
 - **Startup on boot**: Toggle Windows autostart directly from the system tray menu.
 
