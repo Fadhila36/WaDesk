@@ -210,6 +210,35 @@
         return Array.prototype.map.call(node.childNodes, rendered).join('');
     }
 
+    // Like innerText, but with emoji images replaced by their text. Null if an image has none.
+    function composedText(root) {
+        if (qa('img', root).some(function(img) { return !img.getAttribute('data-plain-text') && !img.alt; })) return null;
+        var out = '', started = false, lineBreak = false;
+        function add(text) {
+            if (lineBreak) out += '\n';
+            lineBreak = false;
+            started = true;
+            out += text;
+        }
+        function walk(node) {
+            if (node.nodeType === 3 || node.nodeName === 'IMG') {
+                var text = rendered(node);
+                if (text) add(text);
+            } else if (node.nodeName === 'BR') {
+                add('');
+                lineBreak = true;
+            } else if (node.nodeType === 1) {
+                // A <br> that ends a block only holds its line open, so the two breaks count once.
+                var block = node !== root && !/^(inline|contents|none)/.test(getComputedStyle(node).display);
+                if (block && started) lineBreak = true;
+                Array.prototype.forEach.call(node.childNodes, walk);
+                if (block && started) lineBreak = true;
+            }
+        }
+        walk(root);
+        return out;
+    }
+
     function listState() {
         var scroller = listScroller();
         return { titles: chatRows().map(rowTitle), scroller: scroller, height: scroller ? scroller.scrollHeight : 0 };
@@ -376,7 +405,7 @@
                 // render in a microtask finish before any user input can arrive.
                 await null;
                 typed = rendered(search);
-                if (!typed && await waitFor(function() { return !isEmpty(search); }, 1000) && boxText(search) === name.replace(/\s+/g, ' ')) {
+                if (!typed && await waitFor(function() { return !isEmpty(search); }, 1000) && rendered(search).replace(/\s+/g, ' ').trim() === name.replace(/\s+/g, ' ')) {
                     typed = rendered(search);
                 }
                 if (!accepted || !owned()) return { opened: false, error: 'cannot search chats' };
@@ -505,8 +534,17 @@
             function content() {
                 return (composer.innerText || composer.textContent || '').replace(/\r\n/g, '\n').trim();
             }
+            function empty() {
+                return !content() && !composer.querySelector('img');
+            }
+            function showsText() {
+                var wanted = text.replace(/\r\n/g, '\n').trim();
+                if (!composer.querySelector('img')) return content() === wanted;
+                var shown = composedText(composer);
+                return shown !== null && shown.trim() === wanted.replace(/\u00a0/g, ' ');
+            }
             if (!composer || !unchanged()) return { ok: false, error: 'active chat not confirmed' };
-            if (content() || composer.querySelector('img')) return { ok: false, error: 'existing draft' };
+            if (!empty()) return { ok: false, error: 'existing draft' };
             if (!focusBox(composer) || !unchanged()) return { ok: false, error: 'cannot insert text' };
             if (expired(deadline)) return { ok: false, error: 'send request expired' };
             var accepted = document.execCommand('insertText', false, text);
@@ -518,7 +556,7 @@
             async function discard(error) {
                 var cleared = await clearOwned(composerBox, function() {
                     return unchanged() && (composer.innerHTML === inserted ||
-                        (!composer.querySelector('img') && plain(content()) === plain(text)));
+                        showsText() || (!composer.querySelector('img') && plain(content()) === plain(text)));
                 });
                 return { ok: false, error: cleared && unchanged() ? error : error + '; inserted text may remain as a draft' };
             }
@@ -528,12 +566,12 @@
                 button = q('button[data-testid="send"], [data-icon="send"], [data-testid="send"], button[aria-label="Send"], button[aria-label="Kirim"]', composer.closest('footer') || composer.parentElement);
                 return button || !unchanged();
             }, 1000);
-            if (!button || !unchanged() || content() !== text.replace(/\r\n/g, '\n').trim()) {
+            if (!button || !unchanged() || !showsText()) {
                 return discard('chat or draft changed, or send button unavailable');
             }
             if (expired(deadline)) return discard('send request expired');
             (button.closest('button') || button).click();
-            if (!await waitFor(function() { return unchanged() && !content(); }, 2000)) {
+            if (!await waitFor(function() { return unchanged() && empty(); }, 2000)) {
                 return { ok: false, error: 'submission unconfirmed, check chat before retrying' };
             }
             return { ok: true, status: 'submitted', chat: activeChat() };

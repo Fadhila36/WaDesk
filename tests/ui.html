@@ -13,13 +13,21 @@ window.addEventListener('unhandledrejection', event => {
 });
 window.chrome = window.chrome || {};
 window.chrome.webview = {postMessage: message => messages.push(message)};
+// Loaded with the page: waiting for a decode later would let the virtual clock run out.
+const original = new Image();
+{
+    const canvas = document.createElement('canvas');
+    canvas.width = 100;
+    canvas.height = 50;
+    original.src = canvas.toDataURL('image/png');
+}
 </script>
 <script src="../src/assets/scripts/privacy.js"></script>
 <script src="../src/assets/scripts/overlay.js"></script>
 <script src="../src/assets/scripts/updater.js"></script>
 <script src="../src/assets/scripts/agent.js"></script>
 <script>
-document.addEventListener('DOMContentLoaded', async () => {
+window.addEventListener('load', async () => {
     const results = document.querySelector('#results');
     let fails = 0;
     function check(condition, name) {
@@ -36,7 +44,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const search = searchHost.firstChild;
     const title = document.querySelector('#main header span');
     const ROW = 40;
-    let chats = [], plainRows = false, frozen = false, clicked = null, shown = [], filterDelay = 100;
+    let chats = [], plainRows = false, frozen = false, clicked = null, shown = [], searchResponds = true;
     // Virtualised like the real list: only rows near the viewport exist in the DOM.
     function draw() {
         pane.querySelectorAll('[role=listitem]').forEach(row => row.remove());
@@ -62,7 +70,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const spacer = document.createElement('div');
     pane.append(spacer);
     pane.addEventListener('scroll', () => frozen || draw());
-    search.addEventListener('input', () => setTimeout(filter, filterDelay));
+    search.addEventListener('input', () => searchResponds && setTimeout(filter, 100));
     function setChats(names) {
         chats = names.map((name, index) => ({name, index}));
         clicked = null;
@@ -151,17 +159,22 @@ document.addEventListener('DOMContentLoaded', async () => {
     check(!result.opened && !clicked && search.textContent.includes('x') && !!search.querySelector('img') && !!result.warning, 'user edit after an emoji name is kept');
     search.removeEventListener('input', emojify);
 
-    // Some editors cancel the native insert and render the text a moment later.
+    // Some editors show nothing at first and render the text a moment later.
+    let renders = 0;
     const renderLater = event => {
         if (event.inputType !== 'insertText') return;
-        event.preventDefault();
-        setTimeout(() => { search.textContent = event.data; filter(); }, 100);
+        const html = search.textContent.replace('\u{1F642}', '<img src="data:,x" alt="\u{1F642}">');
+        search.replaceChildren();
+        setTimeout(() => { renders++; search.innerHTML = html; filter(); }, 200);
     };
-    search.addEventListener('beforeinput', renderLater);
-    setChats(['Rina', 'Sari']);
-    result = await call('open_chat', {name:'Sari'});
-    check(!search.textContent, 'text rendered later is still cleared');
-    search.removeEventListener('beforeinput', renderLater);
+    search.addEventListener('input', renderLater);
+    for (const name of ['Sari', 'Rina \u{1F642}']) {
+        setChats(['Rina \u{1F642}', 'Sari', 'Doni']);
+        renders = 0;
+        result = await call('open_chat', {name});
+        check(renders === 1 && result.opened && clicked.name === name && !search.textContent && !search.querySelector('img'), 'text rendered later is used and cleared: ' + name.replace('\u{1F642}', '(emoji)'));
+    }
+    search.removeEventListener('input', renderLater);
 
     // A second match turns up while the results are being checked, after they had settled.
     setChats([...Array.from({length: 40}, (_, i) => 'Budi ' + i), 'Budi', 'Budi']);
@@ -187,11 +200,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     // Search is slow and an incoming message reorders the unfiltered list meanwhile.
     for (const names of [['Doni', 'Sari', 'Rina'], ['Doni', 'Rina', ...filler(30)]]) {
         setChats(names);
-        filterDelay = 60000;
+        searchResponds = false;
         setTimeout(() => { chats.unshift(chats.pop()); shown = chats.slice(); draw(); }, 200);
         result = await call('open_chat', {name:'Rina'});
         check(!result.opened && !clicked && result.error === 'chat search did not settle', 'reordered list is not taken for results (' + names.length + ' chats)');
-        filterDelay = 100;
+        searchResponds = true;
         filter();
     }
 
@@ -242,17 +255,54 @@ document.addEventListener('DOMContentLoaded', async () => {
     document.querySelector('footer button').onclick = () => { clicks++; input.textContent = ''; };
     const sent = await call('send_message',{text:'halo',chat:'Rina'});
     check(sent.ok && sent.status==='submitted' && clicks === 1,'submit once after checking recipient');
+
+    // The composer shows emoji as images, with or without a text alternative.
+    let emoji = '', sentHtml = [], leftover = '';
+    const showEmoji = () => {
+        if (input.textContent.includes('\u{1F642}')) input.innerHTML = input.innerHTML.replaceAll('\u{1F642}', emoji);
+    };
+    input.addEventListener('input', showEmoji);
+    sendButton.onclick = () => { sentHtml.push(input.innerHTML); input.innerHTML = leftover; };
+    async function sendEmoji(image, text) {
+        emoji = image;
+        sentHtml = [];
+        input.textContent = '';
+        return call('send_message', {text, chat:'Rina'});
+    }
+    const smile = '<img src="data:,x" alt="\u{1F642}">';
+    for (const text of ['hi \u{1F642} there', '\u{1F642}', 'a\nb \u{1F642}\n\nc \u{1F642}']) {
+        result = await sendEmoji(smile, text);
+        check(result.ok && sentHtml.length === 1 && sentHtml[0].includes('<img'), 'emoji image is sent: ' + JSON.stringify(text).replaceAll('\u{1F642}', '(emoji)'));
+    }
+    result = await sendEmoji('<img src="data:,x" data-plain-text="\u{1F642}">', 'hi \u{1F642}');
+    check(result.ok && sentHtml.length === 1, 'emoji image with plain text data is sent');
+    result = await sendEmoji('<br>' + smile, 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'added line break is refused and cleaned up');
+    result = await sendEmoji('<img src="data:,x">', 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'emoji image without text is refused and cleaned up');
+    result = await sendEmoji('<img src="data:,x" alt="\u{1F641}">', 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'different emoji image is refused and cleaned up');
+    sendButton.remove();
+    setTimeout(() => input.append('mine'), 300);
+    result = await sendEmoji(smile, 'hi \u{1F642}');
+    check(!result.ok && input.textContent.endsWith('mine') && !!input.querySelector('img'), 'user edit after an emoji image is kept');
+    setTimeout(() => { input.innerHTML = input.innerHTML.replace('data:,x', 'data:,y'); }, 300);
+    result = await sendEmoji(smile, 'hi \u{1F642}');
+    check(!result.ok && !input.childNodes.length, 'redrawn emoji image is still cleaned up');
+    document.querySelector('footer').append(sendButton);
+    result = await sendEmoji(smile, 'a\nb');
+    check(result.ok && sentHtml.length === 1, 'plain multi-line text is sent');
+    for (leftover of [smile, '<img src="data:,x">']) {
+        result = await sendEmoji(smile, 'hello');
+        check(!result.ok && sentHtml.length === 1 && input.innerHTML === leftover, 'image left after the click is unconfirmed and kept');
+    }
+    input.removeEventListener('input', showEmoji);
+    input.textContent = '';
     check(!!(await call('read_messages',{limit:-1})).error, 'invalid message limit');
     const image = document.createElement('div');
     image.className = 'message-in';
-    const canvas = document.createElement('canvas');
-    canvas.width = 100;
-    canvas.height = 50;
-    const original = new Image();
-    original.src = canvas.toDataURL('image/png');
     image.append(original);
     document.body.append(image);
-    await original.decode();
     const media = (await call('read_messages',{max_media_size:40})).messages[0].media;
     check(media?.data_url?.startsWith('data:'+media.mime_type+';'), 'thumbnail MIME');
     const jpeg = Uint8Array.from(atob(media.data_url.split(',')[1]),c=>c.charCodeAt(0));
