@@ -36,3 +36,11 @@ fn test_window_state_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn shortcuts_are_not_registered_system_wide() {
+    let source = include_str!("../src/gui/window.rs");
+    assert!(!source.contains("RegisterHotKey"));
+    // The page posts this message for Ctrl+M; the host must handle it.
+    assert!(include_str!("../src/webview/controller.rs").contains("Some(\"minimize_to_tray\")"));
+}

@@ -267,18 +267,29 @@
             offlineBanner.classList.remove('show');
         });
 
+        // Capture phase, so the page cannot swallow these before they reach WaDesk.
+        window.addEventListener('keydown', function (e) {
+            if (!e.ctrlKey || e.altKey || e.metaKey) return;
+            var key = e.key.toLowerCase();
+            var accounts = e.shiftKey && key === 'a';
+            var minimize = !e.shiftKey && key === 'm';
+            if (!accounts && !minimize) return;
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            if (e.repeat) return;
+            if (accounts) {
+                openModal();
+            } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                window.chrome.webview.postMessage({ type: 'minimize_to_tray' });
+            }
+        }, true);
+
         // Global In-App Keyboard Shortcuts
         window.addEventListener('keydown', function (e) {
             // F5 atau Ctrl+R: Refresh halaman
             if (e.key === 'F5' || (e.ctrlKey && (e.key === 'r' || e.key === 'R'))) {
                 e.preventDefault();
                 window.location.reload();
-                return;
-            }
-
-            if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'a') {
-                e.preventDefault();
-                openModal();
                 return;
             }
 

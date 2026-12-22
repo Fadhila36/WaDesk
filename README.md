@@ -52,6 +52,8 @@ Right-click the WaDesk tray icon and choose **Cek Panggilan** to check WebRTC, m
 | `Ctrl+0` | Reset zoom level to 100% |
 | `Ctrl+=` / `Ctrl+-` | Zoom in and zoom out |
 
+Shortcuts work only while the WaDesk window has focus.
+
 ---
 
 ## Model Context Protocol (MCP) Integration
@@ -70,9 +72,12 @@ File content structure:
 ```json
 {
   "url": "http://127.0.0.1:5987/mcp",
-  "token": "wadesk_sec_..."
+  "token": "wadesk_sec_...",
+  "webhook_secret": "..."
 }
 ```
+
+`token` authorises API requests. Never share it with a webhook receiver; use `webhook_secret` for that (see [Webhooks](#webhooks)).
 
 ### Client Configuration
 
@@ -147,7 +152,25 @@ For scripts or third-party webhooks that do not use the JSON-RPC format, WaDesk 
 
 ---
 
-For automated sends, include the exact display name in the same request as the text. The agent rejects ambiguous visible matches, existing drafts and unconfirmed recipients. A successful submission means the composer cleared after the send action. Check the conversation before retrying a timeout or unconfirmed submission. Delivery receipts are not tracked.
+For automated sends, include the exact display name in the same request as the text. The agent searches the chat list, checks every result, and opens the chat only when exactly one matches. It cannot tell apart two results with the same name, so it rejects them, and it also stops when there are too many results to check. A lookup takes at least a few seconds; allow up to a minute before a client times out.
+
+The agent refuses to run while the WhatsApp search box or the message box contains your text. It clears its own search text afterwards and reports when it could not. If a send fails before the send action, it removes the text it inserted unless the chat or the text has changed since.
+
+A successful submission means the composer cleared after the send action. Check the conversation before retrying a timeout or unconfirmed submission. Delivery receipts are not tracked.
+
+### Webhooks
+
+WaDesk posts a `message.incoming` event to each URL in `%APPDATA%\WaDesk\webhooks.json`:
+
+```json
+{ "urls": ["https://example.com/hook"] }
+```
+
+Each request carries `X-Wadesk-Profile` and `X-Wadesk-Secret`. Compare the latter with `webhook_secret` from the profile's `mcp.json` (`mcp-<id>.json` for additional profiles). Every profile has its own persistent secret, which is separate from the API token.
+
+Redirects are not followed, so configure the final URL.
+
+Earlier versions sent the API token as `X-Wadesk-Secret`. Update receivers that checked for it.
 
 ## Data Storage
 
@@ -160,9 +183,12 @@ Session storage, authentication credentials, and local settings are stored local
 %APPDATA%\WaDesk\window_state.json         # Window dimensions, position, and maximize state
 %APPDATA%\WaDesk\prefs.json                # User preferences (privacy blur, mute on minimize)
 %APPDATA%\WaDesk\webhooks.json             # Registered webhook notification URLs
-%APPDATA%\WaDesk\mcp.json                  # Loopback server discovery endpoint and bearer token
+%APPDATA%\WaDesk\mcp.json                  # Loopback server discovery endpoint, bearer token, and webhook secret
 %APPDATA%\WaDesk\mcp-token                 # DPAPI-encrypted API bearer token
+%APPDATA%\WaDesk\webhook-secret            # DPAPI-encrypted webhook secret
 ```
+
+If `accounts.json` is damaged, WaDesk leaves it unchanged, saves a copy as `accounts.json.corrupt-<hash>`, and refuses account changes until the file is repaired or removed.
 
 WaDesk does not transmit messages, chat logs, or account tokens to external telemetry servers. Network requests connect directly to `web.whatsapp.com` and GitHub for release checks.
 
@@ -212,7 +238,7 @@ Download `WaDesk-<version>-macOS-Universal.dmg` (supports both Apple Silicon and
 ## Building from Source
 
 ### Prerequisites
-- [Rust toolchain](https://rustup.rs/) (version 1.80 or newer)
+- [Rust toolchain](https://rustup.rs/) (version 1.89 or newer)
 - On Windows: Windows 10/11 with the Microsoft Edge WebView2 runtime installed
 - On Linux: standard build utilities for the headless server
 

@@ -1,3 +1,4 @@
+use crate::config::AccountsManifest;
 use crate::error::{Result, WaDeskError};
 use crate::webview::bridge::RpcCoordinator;
 use serde_json::Value;
@@ -86,6 +87,39 @@ pub fn ensure_webview2_installed() -> Result<()> {
     Err(WaDeskError::WebView2(
         "Microsoft Edge WebView2 Runtime is not installed".to_string(),
     ))
+}
+
+fn accounts_file() -> std::path::PathBuf {
+    crate::config::AppPaths::for_profile(crate::config::DEFAULT_PROFILE_ID).accounts_file
+}
+
+/// Ubah daftar akun di bawah kunci; kegagalan dilaporkan ke pengguna dan tidak menyimpan apa pun.
+fn update_accounts<T>(
+    hwnd: HWND,
+    change: impl FnOnce(&mut AccountsManifest) -> T,
+) -> Option<(AccountsManifest, T)> {
+    AccountsManifest::update(&accounts_file(), change)
+        .map_err(|err| crate::gui::window::report_accounts_error(hwnd, &err))
+        .ok()
+}
+
+fn render_accounts(hwnd: HWND, manifest: &AccountsManifest, current_json: &str) {
+    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
+        let script = format!(
+            "window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});",
+            json, current_json
+        );
+        crate::gui::window::eval_script(hwnd, &script);
+    }
+}
+
+fn launch_profile(id: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--profile")
+            .arg(id)
+            .spawn();
+    }
 }
 
 /// Host controller yang membungkus ICoreWebView2 dan controller
@@ -261,13 +295,13 @@ impl WebViewHost {
                                     );
                                 } else {
                                     let paths = crate::config::AppPaths::for_profile(&current_id);
-                                    let manifest = crate::config::AccountsManifest::load_or_default(
-                                        &paths.accounts_file,
-                                    );
-                                    let account = manifest
-                                        .get(&current_id)
-                                        .map(|a| a.name.as_str())
-                                        .unwrap_or("WaDesk");
+                                    let account =
+                                        AccountsManifest::load_or_default(&paths.accounts_file)
+                                            .ok()
+                                            .and_then(|m| {
+                                                m.get(&current_id).map(|a| a.name.clone())
+                                            })
+                                            .unwrap_or_else(|| "WaDesk".to_string());
                                     let notification_title = format!("{} — {}", account, title);
                                     crate::gui::tray::TrayIcon::show_balloon_static(
                                         hwnd,
@@ -317,47 +351,39 @@ impl WebViewHost {
                                     .unwrap_or("latest");
                                 crate::gui::updater::schedule_install_on_exit(hwnd, version);
                             }
+                            Some("minimize_to_tray") => {
+                                crate::gui::window::minimize_to_tray(hwnd);
+                            }
                             Some("get_accounts") => {
-                                let paths = crate::config::AppPaths::for_profile(
-                                    crate::config::DEFAULT_PROFILE_ID,
-                                );
-                                let manifest = crate::config::AccountsManifest::load_or_default(
-                                    &paths.accounts_file,
-                                );
-                                if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                    let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                    crate::gui::window::eval_script(hwnd, &script);
+                                match AccountsManifest::load_or_default(&accounts_file()) {
+                                    Ok(manifest) => render_accounts(hwnd, &manifest, &current_json),
+                                    Err(err) => {
+                                        crate::gui::window::report_accounts_error(hwnd, &err)
+                                    }
                                 }
                             }
                             Some("add_account") => {
                                 if let Some(name) = val.get("name").and_then(|n| n.as_str()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
+                                    let added = update_accounts(hwnd, |manifest| {
+                                        let id = format!(
+                                            "acct_{}",
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis()
                                         );
-                                    let new_id = format!(
-                                        "acct_{}",
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                    );
-                                    let new_acct = crate::config::Account {
-                                        id: new_id.clone(),
-                                        name: name.to_string(),
-                                        service: "WA".to_string(),
-                                        autostart: true,
-                                    };
-                                    manifest.add_or_update(new_acct);
-                                    let _ = manifest.save(&paths.accounts_file);
-                                    let _ =
-                                        crate::config::AppPaths::for_profile(&new_id).ensure_dirs();
-                                    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                        let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                        crate::gui::window::eval_script(hwnd, &script);
+                                        manifest.add_or_update(crate::config::Account {
+                                            id: id.clone(),
+                                            name: name.to_string(),
+                                            service: "WA".to_string(),
+                                            autostart: true,
+                                        });
+                                        id
+                                    });
+                                    if let Some((manifest, new_id)) = added {
+                                        let _ = crate::config::AppPaths::for_profile(&new_id)
+                                            .ensure_dirs();
+                                        render_accounts(hwnd, &manifest, &current_json);
                                     }
                                 }
                             }
@@ -366,85 +392,44 @@ impl WebViewHost {
                                     val.get("id").and_then(|i| i.as_str()),
                                     val.get("name").and_then(|n| n.as_str()),
                                 ) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    if let Some(acct) =
-                                        manifest.accounts.iter_mut().find(|a| a.id == id)
-                                    {
-                                        acct.name = new_name.to_string();
-                                        let _ = manifest.save(&paths.accounts_file);
-                                    }
-                                    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                        let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                        crate::gui::window::eval_script(hwnd, &script);
+                                    let renamed = update_accounts(hwnd, |manifest| {
+                                        if let Some(acct) =
+                                            manifest.accounts.iter_mut().find(|a| a.id == id)
+                                        {
+                                            acct.name = new_name.to_string();
+                                        }
+                                    });
+                                    if let Some((manifest, ())) = renamed {
+                                        render_accounts(hwnd, &manifest, &current_json);
                                     }
                                 }
                             }
                             Some("remove_account") => {
                                 if let Some(id) = val.get("id").and_then(|i| i.as_str()) {
                                     if id != crate::config::DEFAULT_PROFILE_ID && id != current_id {
-                                        let paths = crate::config::AppPaths::for_profile(
-                                            crate::config::DEFAULT_PROFILE_ID,
-                                        );
-                                        let mut manifest =
-                                            crate::config::AccountsManifest::load_or_default(
-                                                &paths.accounts_file,
-                                            );
-                                        manifest.remove(id);
-                                        let _ = manifest.save(&paths.accounts_file);
-                                        if let Ok(json) = serde_json::to_string(&manifest.accounts)
-                                        {
-                                            let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                            crate::gui::window::eval_script(hwnd, &script);
+                                        let removed =
+                                            update_accounts(hwnd, |manifest| manifest.remove(id));
+                                        if let Some((manifest, _)) = removed {
+                                            render_accounts(hwnd, &manifest, &current_json);
                                         }
                                     }
                                 }
                             }
                             Some("switch_account") => {
                                 if let Some(id) = val.get("id").and_then(|i| i.as_str()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    manifest.set_last_active(id);
-                                    let _ = manifest.save(&paths.accounts_file);
-
-                                    if let Ok(exe) = std::env::current_exe() {
-                                        let _ = std::process::Command::new(exe)
-                                            .arg("--profile")
-                                            .arg(id)
-                                            .spawn();
-                                    }
+                                    update_accounts(hwnd, |manifest| manifest.set_last_active(id));
+                                    launch_profile(id);
                                 }
                             }
                             Some("switch_account_index") => {
                                 if let Some(idx) = val.get("index").and_then(|i| i.as_u64()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    if let Some(acct) = manifest.accounts.get(idx as usize) {
-                                        let acct_id = acct.id.clone();
-                                        manifest.set_last_active(&acct_id);
-                                        let _ = manifest.save(&paths.accounts_file);
-
-                                        if let Ok(exe) = std::env::current_exe() {
-                                            let _ = std::process::Command::new(exe)
-                                                .arg("--profile")
-                                                .arg(&acct_id)
-                                                .spawn();
-                                        }
+                                    let selected = update_accounts(hwnd, |manifest| {
+                                        let id = manifest.accounts.get(idx as usize)?.id.clone();
+                                        manifest.set_last_active(&id);
+                                        Some(id)
+                                    });
+                                    if let Some((_, Some(id))) = selected {
+                                        launch_profile(&id);
                                     }
                                 }
                             }

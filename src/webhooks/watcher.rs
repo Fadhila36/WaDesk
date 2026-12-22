@@ -94,6 +94,14 @@ pub async fn send_webhook_event(
         .await;
 }
 
+/// Redirect tidak diikuti: header secret akan ikut terkirim ke host tujuan redirect.
+pub fn webhook_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("WaDesk-Webhook-Watcher")
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// Task latar belakang untuk polling unread chat dan mengirimkan webhook event ke URL terdaftar
 pub async fn run_webhook_watcher_task(
     webhooks_file: std::path::PathBuf,
@@ -101,10 +109,13 @@ pub async fn run_webhook_watcher_task(
     profile_id: String,
     account_name: String,
 ) {
-    let client = reqwest::Client::builder()
-        .user_agent("WaDesk-Webhook-Watcher")
-        .build()
-        .unwrap_or_default();
+    let client = match webhook_client() {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("Cannot start webhooks: {err}");
+            return;
+        }
+    };
 
     let mut baseline: Option<Vec<ChatItem>> = None;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));

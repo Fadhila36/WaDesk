@@ -11,7 +11,7 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetClientRect,
@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
+    WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 static CACHE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -82,11 +82,47 @@ pub fn toggle_privacy_blur(hwnd: HWND) {
     apply_preferences_to_hwnd(hwnd);
 }
 
+pub fn report_accounts_error(hwnd: HWND, err: &WaDeskError) {
+    eprintln!("Accounts: {err}");
+    TrayIcon::show_balloon_static(
+        hwnd,
+        "Daftar akun tidak dapat diakses",
+        "Perubahan tidak disimpan dan accounts.json tidak ditimpa. Coba lagi, atau periksa accounts.json dan salinan .corrupt di %APPDATA%\\WaDesk.",
+    );
+}
+
 pub const WM_DISPATCH_UI: u32 = WM_USER + 100;
 
-pub const HOTKEY_PRIVACY: i32 = 101;
-pub const HOTKEY_OVERLAY: i32 = 102;
-pub const HOTKEY_MINIMIZE: i32 = 103;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Privacy,
+    Accounts,
+    Minimize,
+}
+
+/// Shortcuts typed while the host window itself has focus. Keys typed in the web
+/// content never reach this window; the injected scripts handle those.
+fn host_shortcut(vk: usize, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
+    if !ctrl || alt {
+        return None;
+    }
+    match (vk as u8, shift) {
+        (b'P', true) => Some(Shortcut::Privacy),
+        (b'A', true) => Some(Shortcut::Accounts),
+        (b'M', false) => Some(Shortcut::Minimize),
+        _ => None,
+    }
+}
+
+pub fn minimize_to_tray(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    set_eco_qos(true);
+    if get_preferences().mute_on_minimize {
+        crate::win32::audio::set_audio_muted(true);
+    }
+}
 
 pub struct WindowConfig {
     pub title: String,
@@ -166,11 +202,6 @@ impl AppWindow {
             set_dark_titlebar(hwnd);
             state.apply_to_hwnd(hwnd);
 
-            // Register desktop hotkeys
-            let _ = RegisterHotKey(hwnd, HOTKEY_PRIVACY, MOD_CONTROL | MOD_SHIFT, 0x50); // Ctrl+Shift+P
-            let _ = RegisterHotKey(hwnd, HOTKEY_OVERLAY, MOD_CONTROL | MOD_SHIFT, 0x41); // Ctrl+Shift+A
-            let _ = RegisterHotKey(hwnd, HOTKEY_MINIMIZE, MOD_CONTROL, 0x4D); // Ctrl+M
-
             let tray = TrayIcon::new(hwnd, &config.title, hicon);
             let is_visible = Arc::new(AtomicBool::new(true));
 
@@ -227,9 +258,6 @@ impl Drop for AppWindow {
     fn drop(&mut self) {
         crate::gui::updater::execute_pending_install_on_exit();
         unsafe {
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_PRIVACY);
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_OVERLAY);
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_MINIMIZE);
             let ctrl_ptr = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             if ctrl_ptr != 0 {
                 let _ = Box::from_raw(ctrl_ptr as *mut webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller);
@@ -725,33 +753,24 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_HOTKEY => {
-            match wparam.0 as i32 {
-                HOTKEY_PRIVACY => {
-                    let mut p = PREFS.lock().unwrap();
-                    if let Some(ref mut prefs) = *p {
-                        prefs.privacy_blur = !prefs.privacy_blur;
-                    }
-                    drop(p);
-                    save_current_preferences();
-                    apply_preferences_to_hwnd(hwnd);
-                }
-                HOTKEY_OVERLAY => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    eval_script_on_hwnd(
+        // Without a focused window, Windows sends plain keys as WM_SYSKEYDOWN.
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+            let Some(shortcut) =
+                host_shortcut(wparam.0, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
+            else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            // Bit 30 is set while the key is held down.
+            if lparam.0 & (1 << 30) == 0 {
+                match shortcut {
+                    Shortcut::Privacy => toggle_privacy_blur(hwnd),
+                    Shortcut::Accounts => eval_script_on_hwnd(
                         hwnd,
                         "window.wadeskOverlay && window.wadeskOverlay.open();",
-                    );
+                    ),
+                    Shortcut::Minimize => minimize_to_tray(hwnd),
                 }
-                HOTKEY_MINIMIZE => {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    set_eco_qos(true);
-                    if get_preferences().mute_on_minimize {
-                        crate::win32::audio::set_audio_muted(true);
-                    }
-                }
-                _ => {}
             }
             LRESULT(0)
         }
@@ -784,11 +803,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             // Minimize to tray on close button click
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            set_eco_qos(true);
-            if get_preferences().mute_on_minimize {
-                crate::win32::audio::set_audio_muted(true);
-            }
+            minimize_to_tray(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -796,5 +811,23 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_shortcuts_need_exact_modifiers() {
+        let find = |key: u8, ctrl, shift, alt| host_shortcut(key as usize, ctrl, shift, alt);
+        assert_eq!(find(b'P', true, true, false), Some(Shortcut::Privacy));
+        assert_eq!(find(b'A', true, true, false), Some(Shortcut::Accounts));
+        assert_eq!(find(b'M', true, false, false), Some(Shortcut::Minimize));
+        assert_eq!(find(b'M', true, true, false), None);
+        assert_eq!(find(b'M', true, false, true), None);
+        assert_eq!(find(b'M', false, false, false), None);
+        assert_eq!(find(b'A', true, false, false), None);
+        assert_eq!(find(b'P', false, true, false), None);
     }
 }

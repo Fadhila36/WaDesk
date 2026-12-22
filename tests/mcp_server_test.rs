@@ -11,7 +11,8 @@ fn test_discovery_file_format() {
     let url = "http://127.0.0.1:5987/mcp";
     let token = "4568ca030bfaf29c780531d238a03b346fb021733fd07743";
 
-    write_mcp_discovery(&discovery_path, url, token).expect("write discovery should succeed");
+    write_mcp_discovery(&discovery_path, url, token, "hook")
+        .expect("write discovery should succeed");
 
     let content = std::fs::read_to_string(&discovery_path).expect("read discovery should succeed");
     let parsed: serde_json::Value =
@@ -19,6 +20,7 @@ fn test_discovery_file_format() {
 
     assert_eq!(parsed["url"], url);
     assert_eq!(parsed["token"], token);
+    assert_eq!(parsed["webhook_secret"], "hook");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -213,6 +215,7 @@ async fn test_start_loopback_server_live() {
         user_data_dir: temp_dir.clone(),
         discovery_file: temp_dir.join("mcp.json"),
         token_file: temp_dir.join("mcp-token"),
+        webhook_secret_file: temp_dir.join("webhook-secret"),
         accounts_file: temp_dir.join("accounts.json"),
         webhooks_file: temp_dir.join("webhooks.json"),
         window_state_file: temp_dir.join("window_state.json"),
@@ -221,10 +224,15 @@ async fn test_start_loopback_server_live() {
     };
 
     let token = "test_token_1234567890".to_string();
-    let handle = start_loopback_server(token.clone(), &paths)
+    let handle = start_loopback_server(token.clone(), "hook", &paths)
         .await
         .expect("server must start");
     assert!(handle.port > 0);
+
+    let discovery: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&paths.discovery_file).unwrap()).unwrap();
+    assert_eq!(discovery["token"], token.as_str());
+    assert_eq!(discovery["webhook_secret"], "hook");
 
     // Make an actual HTTP POST to /mcp
     let client = reqwest::Client::new();

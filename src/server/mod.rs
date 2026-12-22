@@ -30,7 +30,11 @@ pub struct ServerHandle {
     pub port: u16,
 }
 
-pub async fn start_loopback_server(token: String, paths: &AppPaths) -> Result<ServerHandle> {
+pub async fn start_loopback_server(
+    token: String,
+    webhook_secret: &str,
+    paths: &AppPaths,
+) -> Result<ServerHandle> {
     let state = ServerState {
         token: token.clone(),
         pacer: Arc::new(SendPacer::default()),
@@ -56,7 +60,7 @@ pub async fn start_loopback_server(token: String, paths: &AppPaths) -> Result<Se
     let url = format!("http://{}/mcp", addr);
 
     // Tulis endpoint discovery
-    write_mcp_discovery(&paths.discovery_file, &url, &token)?;
+    write_mcp_discovery(&paths.discovery_file, &url, &token, webhook_secret)?;
 
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
