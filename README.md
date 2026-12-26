@@ -310,6 +310,6 @@ The resulting binary will be located at `target/release/wadesk.exe` (or `target/
 
 ## License
 
-This project is licensed under either the MIT License or the Apache License 2.0.
+This project is licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).
 
 WaDesk is an independent open-source project and is not affiliated with, sponsored by, or endorsed by WhatsApp LLC, Meta Platforms, Inc., or Microsoft Corporation.
