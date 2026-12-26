@@ -1,0 +1,262 @@
+# WaDesk CI/CD. The steps live in scripts/ci/; pinned tool versions in scripts/ci/versions.env.
+#
+#   prepare --+-- linux ----+
+#             +-- windows --+-- release   (master and v* tags only)
+#             +-- macos ----+
+#
+# macos runs for pull requests to master, master and v* tags. The pull request part
+# needs a trigger with the option "PR opened or pushed to, default branch and tag pushes".
+version: 2.1
+
+parameters:
+  run-macos:
+    description: Also run the macOS job on a manually started pipeline (about 200 credits per minute)
+    type: boolean
+    default: false
+
+commands:
+  restore-cargo:
+    parameters:
+      platform:
+        type: string
+    steps:
+      - restore_cache:
+          name: Restore compiled dependencies
+          # CircleCI matches keys by prefix, so the scope comes first. Only builds that can
+          # release (same condition as the release job) use "release"; pull requests and
+          # other branches use "branch". A release never restores what those builds saved.
+          key: &cargo-key cargo-v2-<< pipeline.event.name != "pull_request" and (pipeline.git.tag starts-with "v" or pipeline.git.branch == "master") and "release" or "branch" >>-<< parameters.platform >>-{{ checksum "ci-workspace/version/cargo.key" }}
+
+  save-cargo:
+    parameters:
+      platform:
+        type: string
+      cargo-home:
+        type: string
+        default: ~/.cargo
+    steps:
+      - save_cache:
+          name: Save compiled dependencies
+          key: *cargo-key
+          paths:
+            - << parameters.cargo-home >>/registry/index
+            - << parameters.cargo-home >>/registry/cache
+            - target
+
+  # Makes the packages downloadable in CircleCI and hands them to the release job.
+  store-packages:
+    parameters:
+      platform:
+        type: string
+    steps:
+      - store_artifacts:
+          path: ci-workspace/assets/<< parameters.platform >>
+          destination: packages
+      - persist_to_workspace:
+          root: ci-workspace
+          paths:
+            - assets/<< parameters.platform >>
+
+jobs:
+  prepare:
+    docker:
+      - image: cimg/base:2026.11-24.04@sha256:4e57f523172e8f5bbf9cb57393b80c964ac0e6c75ee70ebd8c980d11bb503c01
+    resource_class: small
+    steps:
+      - checkout:
+          method: full
+      - run:
+          name: Check the CI scripts
+          command: |
+            git ls-files -z 'scripts/ci/*.sh' 'installer/linux/*.sh' | xargs -0 shellcheck -x
+            python3 scripts/ci/tests/test_ci.py
+      - run:
+          name: Resolve the version for all jobs
+          command: bash scripts/ci/prepare.sh
+      - persist_to_workspace:
+          root: ci-workspace
+          paths:
+            - version
+
+  linux:
+    docker:
+      - image: cimg/rust:1.98.1@sha256:2fff6f57cfe4a5358e10dca593ade8b1079b3abe693948d41f7770f1684e479c
+    resource_class: large
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout:
+          method: full
+      - attach_workspace:
+          at: ci-workspace
+      - run:
+          name: Apply the version
+          command: |
+            . scripts/ci/versions.env
+            rustc --version | grep -F "rustc $RUST_VERSION "
+            bash scripts/ci/apply-version.sh
+      - restore-cargo:
+          platform: linux-x64
+      - run:
+          name: Check formatting and lint
+          command: |
+            cargo fmt --all -- --check
+            cargo clippy --locked --all-targets
+      - run:
+          name: Install Chrome
+          command: bash scripts/ci/linux/install-chrome.sh
+      - run:
+          name: Test the UI in headless Chrome
+          command: python3 tests/run_ui.py
+      - run:
+          name: Test
+          command: cargo test --locked
+      - run:
+          name: Build release
+          command: cargo build --locked --release
+      - run:
+          name: Package
+          command: bash scripts/ci/linux/package.sh
+      - run:
+          name: Install and run the packages
+          command: bash scripts/ci/linux/install-test.sh
+      - store-packages:
+          platform: linux
+      - run:
+          name: Trim the cache
+          command: bash scripts/ci/clean-target.sh
+      - save-cargo:
+          platform: linux-x64
+
+  windows:
+    machine:
+      image: windows-server-2022-gui:2026.10.2
+      shell: powershell.exe -ExecutionPolicy Bypass
+    resource_class: windows.medium
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: C:\ci\cargo
+      RUSTUP_HOME: C:\ci\rustup
+      INNO_DIR: C:\ci\inno
+    steps:
+      - checkout:
+          method: full
+      - attach_workspace:
+          at: ci-workspace
+      - restore-cargo:
+          platform: windows-x64
+      - run:
+          name: Apply the version, install Rust and Inno Setup
+          command: .\scripts\ci\windows\setup.ps1
+      - run:
+          name: Test
+          command: .\scripts\ci\windows\cargo.ps1 test --locked
+      - run:
+          name: Build release
+          command: .\scripts\ci\windows\cargo.ps1 build --locked --release
+      - run:
+          name: Package
+          command: .\scripts\ci\windows\package.ps1
+      - store-packages:
+          platform: windows
+      - run:
+          name: Trim the cache
+          command: .\scripts\ci\windows\clean-target.ps1
+      - save-cargo:
+          platform: windows-x64
+          cargo-home: C:/ci/cargo
+
+  macos:
+    macos:
+      # Xcode 27 can only target macOS 12 and newer; WaDesk supports macOS 11.
+      xcode: "26.6"
+    resource_class: m4pro.medium
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout:
+          method: full
+      - attach_workspace:
+          at: ci-workspace
+      - run:
+          name: Apply the version and install Rust
+          command: |
+            bash scripts/ci/apply-version.sh
+            bash scripts/ci/macos/setup.sh
+      - restore-cargo:
+          platform: macos-arm64
+      - run:
+          name: Test
+          command: cargo test --locked
+      - run:
+          name: Build release
+          command: cargo build --locked --release
+      - run:
+          name: Package
+          command: bash scripts/ci/macos/package.sh
+      - run:
+          name: Install and run the app from the DMG
+          command: bash scripts/ci/macos/install-test.sh
+      - store-packages:
+          platform: macos
+      - run:
+          name: Trim the cache
+          command: bash scripts/ci/clean-target.sh
+      - save-cargo:
+          platform: macos-arm64
+
+  release:
+    docker:
+      - image: cimg/base:2026.11-24.04@sha256:4e57f523172e8f5bbf9cb57393b80c964ac0e6c75ee70ebd8c980d11bb503c01
+    resource_class: small
+    steps:
+      - checkout:
+          method: full
+      - attach_workspace:
+          at: ci-workspace
+      - run:
+          name: Install the GitHub CLI
+          command: bash scripts/ci/linux/install-gh.sh
+      - run:
+          name: Publish, or dry run when WADESK_PUBLISH is not true
+          command: |
+            git fetch --quiet --force --tags origin
+            python3 scripts/ci/release.py --workspace ci-workspace
+
+workflows:
+  build:
+    # The release job pushes a "chore(release): bump version to ..." commit and tags it.
+    # [skip ci] in that message already stops both pipelines; this is the second guard.
+    # The old `main` branch never builds.
+    when: |
+      not (pipeline.git.commit.subject starts-with "chore(release): bump version to ")
+      and not (pipeline.git.branch == "main")
+    jobs:
+      # CircleCI runs jobs for tags only when a filter allows it.
+      - prepare:
+          filters: &branches-and-version-tags
+            pipeline.git.tag starts-with "v" or pipeline.git.branch != ""
+      - linux:
+          requires: [prepare]
+          filters: *branches-and-version-tags
+      - windows:
+          requires: [prepare]
+          filters: *branches-and-version-tags
+      - macos:
+          requires: [prepare]
+          filters: |
+            pipeline.git.tag starts-with "v"
+            or pipeline.git.branch == "master"
+            or pipeline.parameters.run-macos
+            or (pipeline.event.name == "pull_request"
+              and pipeline.event.pull_request.base.ref == "master")
+      - release:
+          requires: [linux, windows, macos]
+          context: wadesk-release
+          serial-group: << pipeline.project.slug >>/release
+          # The pull_request check covers a pull request whose own branch is master.
+          filters: |
+            pipeline.event.name != "pull_request"
+            and (pipeline.git.tag starts-with "v" or pipeline.git.branch == "master")
