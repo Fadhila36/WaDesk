@@ -8,10 +8,12 @@ use std::time::{Duration, Instant};
 use wadesk::gui::state::WindowState;
 use wadesk::gui::tray::{taskbar_created_message, TRAY_ID, WM_TRAYICON};
 use wadesk::gui::window::{minimize_to_tray, AppWindow, WindowConfig};
-use wadesk::win32::instance::{instance_windows, InstanceWindow, SingleInstanceGuard};
-use wadesk::win32::shutdown::close_all_instances;
+use wadesk::win32::instance::{
+    instance_windows, launch, InstanceWindow, Launch, SingleInstanceGuard,
+};
+use wadesk::win32::shutdown::{close_all_instances, Blocked};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{
     CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject,
     PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
@@ -146,7 +148,7 @@ fn create(profile: &str, title: &str, maximized: bool) -> AppWindow {
     .unwrap()
 }
 
-fn pump(done: impl Fn() -> bool, timeout: Duration) -> bool {
+fn pump(mut done: impl FnMut() -> bool, timeout: Duration) -> bool {
     let start = Instant::now();
     loop {
         unsafe {
@@ -187,7 +189,7 @@ fn instance_process() {
     }
     minimize_to_tray(window.hwnd);
     if mode == "stuck" {
-        std::thread::sleep(Duration::from_secs(6));
+        std::thread::sleep(Duration::from_secs(16));
     }
     window.run_message_loop();
 }
@@ -248,9 +250,13 @@ fn a_second_launch_shows_the_right_account_and_keeps_it_maximized() {
             .collect::<Vec<_>>()
     };
     let focus = |id: &str, title: &str| {
-        SingleInstanceGuard::acquire(&unique_name())
-            .unwrap()
-            .focus_existing_window(id, title, Duration::from_millis(300))
+        // The instances of this test do not hold the mutex of their account.
+        let _running = SingleInstanceGuard::acquire(id).unwrap();
+        match launch(id, title, Duration::from_millis(300)).unwrap() {
+            Launch::Shown => true,
+            Launch::NotFound => false,
+            Launch::Primary(_) => panic!("{id} was started twice"),
+        }
     };
     assert!(!focus("unknown", "WaDesk - Kantor"));
     assert_eq!(visible(), [false, false, false]);
@@ -277,19 +283,85 @@ fn an_instance_that_does_not_close_is_reported_and_left_running() {
         return;
     }
     let mut stuck = start(&unique_name(), "WaDesk - Macet", "stuck");
-    wait_for_windows(&[&stuck]);
+    let mut other = start(&unique_name(), "WaDesk - Kantor", "current");
+    wait_for_windows(&[&stuck, &other]);
     assert_eq!(
-        close_all_instances(Duration::from_secs(1), || false),
-        Err(vec!["WaDesk - Macet".to_string()])
+        // A normal exit can take some seconds on a busy computer.
+        close_all_instances(Duration::from_secs(8), || false),
+        Err(Blocked {
+            running: vec!["WaDesk - Macet".into()],
+            closed: vec!["WaDesk - Kantor".into()],
+        })
     );
+    assert!(other.wait().unwrap().success());
     assert!(stuck.try_wait().unwrap().is_none(), "it was terminated");
     // It handles the request once it responds again.
     assert!(stuck.wait().unwrap().success());
     // An instance without a window is only visible through `in_use`.
     assert_eq!(
         close_all_instances(Duration::from_millis(200), || true),
-        Err(Vec::new())
+        Err(Blocked::default())
     );
+}
+
+#[test]
+fn a_second_launch_does_not_keep_a_stopped_account_running() {
+    if !on_separate_desktop("a_second_launch_does_not_keep_a_stopped_account_running") {
+        return;
+    }
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    unsafe extern "system" fn find_dialog(hwnd: HWND, found: LPARAM) -> BOOL {
+        let (process, dialog) = &mut *(found.0 as *mut (u32, HWND));
+        let mut class = [0u16; 16];
+        let len = GetClassNameW(hwnd, &mut class) as usize;
+        let mut owner = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
+        if owner == *process && String::from_utf16_lossy(&class[..len]) == "#32770" {
+            *dialog = hwnd;
+        }
+        true.into()
+    }
+
+    let id = unique_name();
+    // The parent process deletes this folder. A file in place of the session folder stops the
+    // program before it opens a window or WhatsApp, should it get that far.
+    let data = std::env::temp_dir().join(current_desktop());
+    let profile = data.join("WaDesk").join("profiles").join(&id);
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("UserData"), "").unwrap();
+    // Runs, but has no window.
+    let running = SingleInstanceGuard::acquire(&id).unwrap();
+    assert!(running.is_primary());
+    let mut second = Running(
+        Command::new(env!("CARGO_BIN_EXE_wadesk"))
+            .args(["--profile", &id])
+            .env("APPDATA", &data)
+            .spawn()
+            .unwrap(),
+    );
+    let mut found = (second.0.id(), HWND::default());
+    let message_is_open = pump(
+        || unsafe {
+            let found = &mut found as *mut (u32, HWND);
+            let _ = EnumWindows(Some(find_dialog), LPARAM(found as isize));
+            !(*found).1.is_invalid()
+        },
+        Duration::from_secs(20),
+    );
+    assert!(message_is_open);
+    drop(running);
+    assert!(
+        SingleInstanceGuard::acquire(&id).unwrap().is_primary(),
+        "the message keeps the account running"
+    );
+    unsafe { PostMessageW(found.1, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    assert!(second.0.wait().unwrap().success());
 }
 
 #[test]

@@ -184,26 +184,37 @@ impl SingleInstanceGuard {
     pub fn is_primary(&self) -> bool {
         self.is_primary
     }
+}
 
-    /// Jika bukan instance utama, tampilkan jendela akun ini. Instance itu mungkin baru
-    /// dimulai dan belum punya jendela, jadi pencarian diulang sampai `timeout`.
-    pub fn focus_existing_window(
-        &self,
-        profile_id: &str,
-        window_title: &str,
-        timeout: Duration,
-    ) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(window) = find_window(&instance_windows(), profile_id, window_title) {
-                activate(window);
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+/// Hasil membuka satu akun.
+pub enum Launch {
+    /// Proses ini yang menjalankan akun, selama guard dipegang.
+    Primary(SingleInstanceGuard),
+    /// Akun sudah berjalan dan jendelanya ditampilkan.
+    Shown,
+    /// Akun masih berjalan, tetapi jendelanya tidak ditemukan.
+    NotFound,
+}
+
+/// Menjadi instance utama akun ini, atau menampilkan jendela instance yang sudah ada. Instance
+/// itu mungkin baru dimulai atau sedang keluar, jadi keduanya dicoba lagi sampai `timeout`.
+/// Mutex tidak dipegang selama menunggu, supaya akun yang sudah berhenti tidak tampak berjalan.
+pub fn launch(profile_id: &str, window_title: &str, timeout: Duration) -> Result<Launch> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let guard = SingleInstanceGuard::acquire(profile_id)?;
+        if guard.is_primary() {
+            return Ok(Launch::Primary(guard));
         }
+        drop(guard);
+        if let Some(window) = find_window(&instance_windows(), profile_id, window_title) {
+            activate(window);
+            return Ok(Launch::Shown);
+        }
+        if Instant::now() >= deadline {
+            return Ok(Launch::NotFound);
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

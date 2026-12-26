@@ -1,3 +1,4 @@
+use crate::win32::shutdown::Blocked;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -11,7 +12,10 @@ use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MESSAGEBOX_STYLE, SW_SHOWNORMAL,
+};
 
 pub const GITHUB_REPO: &str = "Fadhila36/WaDesk";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -470,13 +474,13 @@ impl UpdateJob {
 
 /// Memasang hanya jika semua instance sudah tertutup, lalu selalu membuka WaDesk kembali.
 /// File status hanya untuk pemberitahuan, jadi kehilangannya tidak menghentikan apa pun.
-/// Menghasilkan judul jendela yang tidak mau tertutup, jika ada.
+/// Menghasilkan jendela yang tidak mau tertutup, jika ada.
 fn apply_update(
     job: &UpdateJob,
-    close: impl FnOnce() -> Result<(), Vec<String>>,
+    close: impl FnOnce() -> Result<(), Blocked>,
     install: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
     relaunch: impl FnOnce() -> std::io::Result<()>,
-) -> anyhow::Result<Option<Vec<String>>> {
+) -> anyhow::Result<Option<Blocked>> {
     let blocked = close().err();
     let (status, code) = if blocked.is_some() {
         ("blocked", None)
@@ -521,13 +525,33 @@ fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
     }
 }
 
-fn blocked_message(titles: &[String]) -> String {
-    let open = if titles.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nMasih berjalan:\n{}", titles.join("\n"))
+fn blocked_message(blocked: &Blocked) -> String {
+    let list = |heading: &str, titles: &[String]| {
+        if titles.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{heading}:\n{}", titles.join("\n"))
+        }
     };
-    format!("Pembaruan belum dipasang karena masih ada WaDesk yang belum tertutup.{open}\n\nKlik kanan setiap ikon WaDesk di dekat jam, pilih Keluar, lalu pasang pembaruan lagi.")
+    let running = list("Masih berjalan", &blocked.running);
+    let closed = list(
+        "Sudah ditutup dan perlu Anda buka lagi sendiri",
+        &blocked.closed,
+    );
+    format!("Pembaruan belum dipasang karena masih ada WaDesk yang belum tertutup.{running}{closed}\n\nUntuk mencoba lagi, klik kanan setiap ikon WaDesk di dekat jam, pilih Keluar, lalu pasang pembaruan lagi.")
+}
+
+/// Pesan dari proses pemasang. Tertutup sendiri saat proses itu selesai.
+fn worker_message(text: &str, style: MESSAGEBOX_STYLE) {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("Pembaruan WaDesk"),
+            MB_OK | style | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
 }
 
 // Runs from a separate copy so the installed executable can be replaced.
@@ -536,6 +560,14 @@ pub fn run_update_worker() -> anyhow::Result<bool> {
     let Some(job) = UpdateJob::from_args(&args)? else {
         return Ok(false);
     };
+    if let Err(err) = crate::win32::shutdown::on_update_notice(|| {
+        worker_message(
+            "Pembaruan WaDesk sedang dipasang, jadi akun belum dapat dibuka.\n\nAkun yang memulai pembaruan akan terbuka kembali setelah selesai. Buka akun lain sesudah itu.",
+            MB_ICONINFORMATION,
+        )
+    }) {
+        eprintln!("Update notice: {err}");
+    }
     let lock = crate::win32::shutdown::acquire_update_lock()?;
     if !lock.is_primary() {
         // Another account is already installing an update.
@@ -549,7 +581,7 @@ pub fn run_update_worker() -> anyhow::Result<bool> {
         &job,
         || {
             if !wait_for_exit(job.pid, Duration::from_secs(60)) {
-                return Err(Vec::new());
+                return Err(Blocked::default());
             }
             crate::win32::shutdown::close_all_instances(Duration::from_secs(30), || {
                 exe_in_use(&job.exe)
@@ -576,19 +608,8 @@ pub fn run_update_worker() -> anyhow::Result<bool> {
                 .map(|_| ())
         },
     )?;
-    if let Some(titles) = blocked {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-        };
-        let text: Vec<u16> = blocked_message(&titles).encode_utf16().chain([0]).collect();
-        unsafe {
-            MessageBoxW(
-                None,
-                PCWSTR(text.as_ptr()),
-                w!("Pembaruan WaDesk"),
-                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
-            );
-        }
+    if let Some(blocked) = blocked {
+        worker_message(&blocked_message(&blocked), MB_ICONWARNING);
     }
     Ok(true)
 }
@@ -947,7 +968,14 @@ Run the installer or portable exe.
             for (close, code, status) in [
                 (Ok(()), 0, "finished"),
                 (Ok(()), 5, "failed"),
-                (Err(vec!["WaDesk - Kantor".to_string()]), 0, "blocked"),
+                (
+                    Err(Blocked {
+                        running: vec!["WaDesk - Kantor".into()],
+                        closed: Vec::new(),
+                    }),
+                    0,
+                    "blocked",
+                ),
             ] {
                 let (mut installed, mut relaunched) = (false, false);
                 let blocked = apply_update(
@@ -976,6 +1004,19 @@ Run the installer or portable exe.
             job.state = dir.join("update-result.json");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_update_names_the_accounts_to_reopen() {
+        let mut blocked = Blocked {
+            running: vec!["WaDesk - Macet".into()],
+            closed: vec!["WaDesk - Kantor".into(), "WaDesk - Rumah".into()],
+        };
+        let text = blocked_message(&blocked);
+        assert!(text.contains("Masih berjalan:\nWaDesk - Macet\n\n"));
+        assert!(text.contains("buka lagi sendiri:\nWaDesk - Kantor\nWaDesk - Rumah\n\n"));
+        blocked.closed.clear();
+        assert!(!blocked_message(&blocked).contains("buka lagi sendiri"));
     }
 
     #[test]

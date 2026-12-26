@@ -9,7 +9,8 @@ mod windows_app {
     use wadesk::security::token::TokenManager;
     use wadesk::server::start_loopback_server;
     use wadesk::win32::audio::rename_audio_session;
-    use wadesk::win32::instance::SingleInstanceGuard;
+    use wadesk::win32::instance::{launch, Launch};
+    use wadesk::win32::shutdown::{request_update_notice, update_in_progress};
 
     fn parse_cli_args() -> (String, bool, bool) {
         let args: Vec<String> = env::args().collect();
@@ -56,14 +57,19 @@ mod windows_app {
         }
     }
 
-    fn show_already_running(name: &str) {
+    /// Selama pembaruan dipasang tidak ada akun yang boleh dibuka. Tidak menampilkan apa pun di
+    /// sini: proses ini harus segera keluar supaya wadesk.exe dapat diganti.
+    fn blocked_by_update(start_minimized: bool) -> bool {
+        let blocked = update_in_progress();
+        if blocked && !start_minimized {
+            request_update_notice();
+        }
+        blocked
+    }
+
+    fn show_info(text: &str) {
         use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
-        let text: Vec<u16> = format!(
-            "Akun \"{name}\" sudah berjalan, tetapi jendelanya tidak ditemukan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi."
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect();
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         unsafe {
             MessageBoxW(
                 None,
@@ -76,6 +82,9 @@ mod windows_app {
 
     pub fn run() -> anyhow::Result<()> {
         let (cli_profile_id, is_explicit, start_minimized) = parse_cli_args();
+        if blocked_by_update(start_minimized) {
+            return Ok(());
+        }
         let default_paths = AppPaths::for_profile(DEFAULT_PROFILE_ID);
         default_paths.ensure_dirs()?;
 
@@ -107,15 +116,39 @@ mod windows_app {
         let window_title = format!("{} - {}", APP_NAME, account.name);
 
         // 1. Single Instance check per profile
-        let guard = SingleInstanceGuard::acquire(&profile_id)?;
-        if !guard.is_primary() {
-            let found = guard.focus_existing_window(
-                &profile_id,
-                &window_title,
-                std::time::Duration::from_secs(5),
-            );
-            if !found && !start_minimized {
-                show_already_running(&account.name);
+        let launched = launch(
+            &profile_id,
+            &window_title,
+            std::time::Duration::from_secs(5),
+        )?;
+        if matches!(launched, Launch::Shown) {
+            return Ok(());
+        }
+        // Pembaruan dapat dimulai selama menunggu instance lain.
+        if blocked_by_update(start_minimized) {
+            return Ok(());
+        }
+        let Launch::Primary(guard) = launched else {
+            if !start_minimized {
+                show_info(&format!(
+                    "Akun \"{}\" sudah berjalan, tetapi jendelanya tidak ditemukan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi.",
+                    account.name
+                ));
+            }
+            return Ok(());
+        };
+        // Akun sudah tercatat di atas, jadi jika sekarang tidak ada, akun itu dihapus sebelum
+        // mutex didapat. Jika daftar tidak dapat dibaca, tetap jalankan seperti di atas.
+        let removed = accounts_error.is_none()
+            && AccountsManifest::load_or_default(&default_paths.accounts_file)
+                .is_ok_and(|manifest| manifest.get(&profile_id).is_none());
+        if removed {
+            drop(guard);
+            if !start_minimized {
+                show_info(&format!(
+                    "Akun \"{}\" baru saja dihapus, jadi tidak dibuka.\n\nBuka WaDesk lagi untuk memakai akun lain.",
+                    account.name
+                ));
             }
             return Ok(());
         }

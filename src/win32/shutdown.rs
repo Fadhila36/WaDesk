@@ -1,17 +1,23 @@
 //! Menutup semua instance WaDesk dengan normal sebelum pembaruan dipasang.
 
-use crate::error::Result;
+use crate::error::{Result, WaDeskError};
 use crate::win32::instance::{instance_windows, mutex_exists, InstanceWindow, SingleInstanceGuard};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::core::w;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WAIT_TIMEOUT, WPARAM};
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenEventW, OpenProcess, ResetEvent, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, INFINITE, PROCESS_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsWindow, PostMessageW, PostThreadMessageW, RegisterWindowMessageW, WM_QUIT,
 };
 
 const UPDATE_MUTEX: &str = "Local\\WaDesk_Update";
+const UPDATE_NOTICE: PCWSTR = w!("Local\\WaDesk_UpdateNotice");
 
 /// Dipegang proses pemasang pembaruan selama bekerja.
 pub fn acquire_update_lock() -> Result<SingleInstanceGuard> {
@@ -21,6 +27,34 @@ pub fn acquire_update_lock() -> Result<SingleInstanceGuard> {
 /// Apakah proses pemasang pembaruan sedang bekerja.
 pub fn update_in_progress() -> bool {
     mutex_exists(UPDATE_MUTEX)
+}
+
+/// Menjalankan `show` di thread terpisah setiap kali WaDesk dibuka selama pembaruan. Proses
+/// pemasang yang memberi tahu pengguna, karena ia berjalan dari salinan: pesan dari WaDesk yang
+/// terpasang akan menahan program yang harus diganti. Panggil sebelum `acquire_update_lock`.
+pub fn on_update_notice(show: impl Fn() + Send + 'static) -> Result<()> {
+    let event = unsafe { CreateEventW(None, false, false, UPDATE_NOTICE) }
+        .map_err(|e| WaDeskError::Win32(format!("CreateEventW failed: {e}")))?;
+    let raw = event.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let event = HANDLE(raw as *mut _);
+        while WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+            show();
+            // Launches while the message was open have been answered by it.
+            let _ = ResetEvent(event);
+        }
+    });
+    Ok(())
+}
+
+/// Meminta proses pemasang memberi tahu pengguna bahwa pembaruan sedang dipasang.
+pub fn request_update_notice() {
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, UPDATE_NOTICE) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
 }
 
 /// Dikirim ke instance lain agar keluar dengan normal sebelum pembaruan dipasang.
@@ -78,27 +112,44 @@ impl Drop for Closing {
     }
 }
 
+/// Judul jendela saat batas waktu penutupan habis.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Blocked {
+    pub running: Vec<String>,
+    /// Sudah tertutup atas permintaan pembaruan dan tidak dibuka kembali.
+    pub closed: Vec<String>,
+}
+
 /// Meminta semua instance keluar dengan normal dan menunggu prosesnya selesai. Tidak pernah
-/// menghentikan proses secara paksa. `in_use` mendeteksi instance tanpa jendela. Jika batas
-/// waktu habis, hasilnya judul jendela yang masih berjalan.
+/// menghentikan proses secara paksa. `in_use` mendeteksi instance tanpa jendela.
 pub fn close_all_instances(
     timeout: Duration,
     in_use: impl Fn() -> bool,
-) -> std::result::Result<(), Vec<String>> {
+) -> std::result::Result<(), Blocked> {
     let deadline = Instant::now() + timeout;
     let mut closing: Vec<Closing> = Vec::new();
+    let mut closed = Vec::new();
     loop {
         for window in instance_windows() {
             if !closing.iter().any(|c| c.window.hwnd == window.hwnd) {
                 closing.push(Closing::ask(window));
             }
         }
-        closing.retain(Closing::is_running);
+        closing.retain(|c| {
+            let running = c.is_running();
+            if !running {
+                closed.push(c.window.title.clone());
+            }
+            running
+        });
         if closing.is_empty() && !in_use() {
             return Ok(());
         }
         if Instant::now() >= deadline {
-            return Err(closing.iter().map(|c| c.window.title.clone()).collect());
+            return Err(Blocked {
+                running: closing.iter().map(|c| c.window.title.clone()).collect(),
+                closed,
+            });
         }
         std::thread::sleep(Duration::from_millis(100));
     }
