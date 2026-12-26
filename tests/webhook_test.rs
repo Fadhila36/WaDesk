@@ -539,6 +539,42 @@ async fn watcher_ignores_the_list_during_a_search() {
     );
 }
 
+#[tokio::test]
+async fn watcher_ignores_the_first_list_after_a_search() {
+    let _turn = TURN.lock().await;
+    let body = first_event("after_search", |poll, _| {
+        let alice =
+            |unread, preview| json!([{"name": "Alice", "unread": unread, "preview": preview}]);
+        Ok(match poll {
+            1 | 2 => alice(1, "ok"),
+            3 => json!({"searching": true, "box_has_text": true}),
+            // A result that is still on screen.
+            4 => alice(2, "hasil pencarian"),
+            _ => alice(2, "baru"),
+        })
+    })
+    .await;
+    assert_eq!(body["text"], "baru");
+}
+
+#[tokio::test]
+async fn watcher_counts_a_failed_poll_as_an_absence() {
+    let _turn = TURN.lock().await;
+    let body = first_event("failed", |poll, _| {
+        let alice = |preview| Ok(json!([{"name": "Alice", "unread": 1, "preview": preview}]));
+        match poll {
+            1 | 2 => alice("satu"),
+            // In view the same count with new text is silent, as for "typing…".
+            3 => alice("dua"),
+            4 => Err("timeout".into()),
+            // During the failure the chat may have been read and got a message.
+            _ => alice("tiga"),
+        }
+    })
+    .await;
+    assert_eq!(body["text"], "tiga");
+}
+
 /// Not a real test on its own: the test below reads what it logs.
 #[tokio::test]
 async fn pause_process() {
