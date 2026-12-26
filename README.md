@@ -243,7 +243,7 @@ WaDesk does not transmit messages, chat logs, or account tokens to external tele
 
 ### macOS
 
-Download `WaDesk-<version>-macOS-Universal.dmg` (supports both Apple Silicon and Intel systems):
+Download `WaDesk-<version>-macOS-arm64.dmg`. It requires an Apple Silicon Mac with macOS 11 (Big Sur) or newer; Intel Macs are not supported. The app runs the headless MCP server and has no chat window.
 
 1. **Opening the Disk Image (`.dmg`)**:
    - Because WaDesk is distributed directly via GitHub releases without a paid Apple Developer certificate ($99/yr), macOS Gatekeeper (especially on macOS Sequoia 15+ and Sonoma 14+) blocks direct double-clicking of the `.dmg` file with an alert: *"WaDesk-...dmg Not Opened (Apple could not verify it is free of malware)"*.
@@ -265,14 +265,19 @@ Download `WaDesk-<version>-macOS-Universal.dmg` (supports both Apple Silicon and
      ```bash
      xattr -cr /Applications/WaDesk.app
      ```
-   - Alternatively, you can download `WaDesk-<version>-macOS-Universal.zip`, extract it to `/Applications`, and run the `xattr -cr` command above.
+   - Alternatively, you can download `WaDesk-<version>-macOS-arm64.zip`, extract it to `/Applications`, and run the `xattr -cr` command above.
 
 ### Linux
 - **Debian / Ubuntu**:
   ```bash
   sudo dpkg -i wadesk_<version>_amd64.deb
   ```
-- **Archive**: Extract `WaDesk-<version>-Linux-x86_64.tar.gz` and execute `./install.sh`.
+- **Archive**:
+  ```bash
+  tar -xzf WaDesk-<version>-Linux-x86_64.tar.gz
+  cd WaDesk-<version>-Linux-x86_64
+  sudo ./install.sh
+  ```
 
 ---
 
