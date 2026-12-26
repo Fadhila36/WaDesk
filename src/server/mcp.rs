@@ -214,6 +214,12 @@ pub async fn handle_json_rpc(req: JsonRpcRequest) -> JsonRpcResponse {
             })),
             error: None,
         },
+        "ping" => JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: req.id,
+            result: Some(json!({})),
+            error: None,
+        },
         "tools/list" => JsonRpcResponse {
             jsonrpc: "2.0".to_string(),
             id: req.id,
