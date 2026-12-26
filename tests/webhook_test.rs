@@ -3,8 +3,8 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wadesk::webhooks::watcher::{
-    rfc3339_utc, webhook_client, ChatItem, UnreadTracker, WebhookPayload, WebhookSender,
-    QUEUE_LIMIT, RETRY_DELAYS,
+    rfc3339_utc, webhook_client, ChatItem, ConfigReader, UnreadTracker, WebhookPayload,
+    WebhookSender, QUEUE_LIMIT, RETRY_DELAYS,
 };
 
 type Row = (&'static str, u32, &'static str);
@@ -98,13 +98,88 @@ fn chat_that_disappears_and_returns_is_silent() {
     assert_eq!(poll(&mut tracker, &[new, rows[1]]), [event(new)]);
 }
 
+/// A poll during a search that shows `results`. The agent reports the search instead of them.
+fn search_poll(tracker: &mut UnreadTracker, _results: &[Row]) {
+    tracker.skip_search();
+}
+
 #[test]
 fn search_result_without_a_badge_does_not_refire_the_chat() {
     let rows = [("Alice", 2, "pagi")];
+    let result = [("Alice", 0, "laporan lama")];
     let mut tracker = loaded(&rows);
     for _ in 0..3 {
-        assert!(poll(&mut tracker, &[("Alice", 0, "laporan lama")]).is_empty());
+        search_poll(&mut tracker, &result);
+        // The results can still be on screen just after the box is cleared.
+        assert!(poll(&mut tracker, &result).is_empty());
         assert!(poll(&mut tracker, &rows).is_empty());
+    }
+}
+
+#[test]
+fn search_that_repeats_a_chat_does_not_weaken_detection() {
+    let read = ("Alice", 0, "hai");
+    let mut tracker = loaded(&[read]);
+    search_poll(&mut tracker, &[read, ("Alice", 0, "a"), ("Alice", 0, "b")]);
+    assert!(poll(&mut tracker, &[read]).is_empty());
+    let ok = ("Alice", 1, "ok");
+    for _ in 0..3 {
+        assert_eq!(poll(&mut tracker, &[ok]), [event(ok)]);
+        assert!(poll(&mut tracker, &[("Alice", 0, "ok")]).is_empty());
+    }
+}
+
+#[test]
+fn messages_during_a_long_search_are_reported_afterwards() {
+    let bob = ("Bob", 2, "halo");
+    let mut tracker = loaded(&[("Alice", 1, "pagi"), bob]);
+    for _ in 0..1000 {
+        search_poll(&mut tracker, &[("Zaki", 0, "lama")]);
+    }
+    let now = [("Alice", 1, "siang"), bob, ("Citra", 1, "baru")];
+    assert!(poll(&mut tracker, &now).is_empty());
+    assert_eq!(poll(&mut tracker, &now), [event(now[0]), event(now[2])]);
+    assert!(poll(&mut tracker, &now).is_empty());
+}
+
+#[test]
+fn same_text_after_our_reply_is_reported() {
+    let mut tracker = loaded(&[("Alice", 0, "hai")]);
+    let menu = ("Alice", 1, "menu");
+    for _ in 0..3 {
+        assert_eq!(poll(&mut tracker, &[menu]), [event(menu)]);
+        assert!(poll(&mut tracker, &[menu]).is_empty());
+        assert!(poll(&mut tracker, &[("Alice", 0, "balasan kami")]).is_empty());
+    }
+}
+
+#[test]
+fn chat_read_elsewhere_while_out_of_view_is_reported() {
+    let bob = ("Bob", 0, "halo");
+    for new in [("Alice", 1, "penting"), ("Alice", 5, "penting")] {
+        let mut tracker = loaded(&[("Alice", 5, "e"), bob]);
+        assert!(poll(&mut tracker, &[bob]).is_empty());
+        assert_eq!(poll(&mut tracker, &[new, bob]), [event(new)]);
+        assert!(poll(&mut tracker, &[new, bob]).is_empty());
+        assert!(poll(&mut tracker, &[bob]).is_empty());
+        assert!(poll(&mut tracker, &[new, bob]).is_empty());
+    }
+}
+
+#[test]
+fn changes_without_a_new_message_are_silent() {
+    let pagi = ("Alice", 3, "pagi");
+    let mut tracker = loaded(&[pagi]);
+    // Typing in view, then partly read on the phone.
+    assert!(poll(&mut tracker, &[("Alice", 3, "typing…")]).is_empty());
+    assert!(poll(&mut tracker, &[pagi]).is_empty());
+    assert!(poll(&mut tracker, &[("Alice", 1, "pagi")]).is_empty());
+    // A reload shows rows before their text and badge.
+    let mut tracker = loaded(&[pagi]);
+    for loading in [("Alice", 0, ""), ("Alice", 3, "")] {
+        assert!(poll(&mut tracker, &[]).is_empty());
+        assert!(poll(&mut tracker, &[loading]).is_empty());
+        assert!(poll(&mut tracker, &[pagi]).is_empty());
     }
 }
 
@@ -348,7 +423,147 @@ async fn removed_url_gets_no_queued_events() {
 }
 
 #[tokio::test]
+async fn briefly_missing_config_keeps_queued_events() {
+    const DELAY: &[Duration] = &[Duration::from_millis(300)];
+    let (receiver, url) = Receiver::start(&[500]).await;
+    let file = std::env::temp_dir().join(format!("wadesk_config_{}.json", std::process::id()));
+    let config = json!({ "urls": [url] }).to_string();
+    std::fs::write(&file, &config).unwrap();
+    let mut reader = ConfigReader::default();
+    let mut sender = sender(DELAY, &[]);
+    let mut reload = |sender: &mut WebhookSender| {
+        let config = reader.read(&file);
+        if let Some(config) = &config {
+            sender.set_urls(&config.urls);
+        }
+        config.map(|config| config.urls.len())
+    };
+    assert_eq!(reload(&mut sender), Some(1));
+    sender.send(payload("A"));
+    sender.send(payload("B"));
+    receiver.wait_for(1).await;
+    // Twice, with a good read between: single misses never add up.
+    for _ in 0..2 {
+        std::fs::remove_file(&file).unwrap();
+        reload(&mut sender);
+        std::fs::write(&file, &config).unwrap();
+        assert_eq!(reload(&mut sender), Some(1));
+    }
+    receiver.wait_for(3).await;
+    assert_eq!(receiver.chats(), ["A", "A", "B"]);
+
+    std::fs::remove_file(&file).unwrap();
+    reload(&mut sender);
+    assert_eq!(
+        reload(&mut sender),
+        Some(0),
+        "a deleted file stops delivery"
+    );
+}
+
+// The dispatcher is global, so the tests that run the watcher take turns.
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Runs the watcher against `reply`, which gets the poll number and whether the caller asked to
+/// be told about a search. Returns the first event.
+async fn first_event(
+    name: &str,
+    reply: impl Fn(usize, bool) -> Value + Send + Sync + 'static,
+) -> Value {
+    use wadesk::server::mcp::set_global_tool_dispatcher;
+    use wadesk::webhooks::watcher::run_webhook_watcher_task;
+
+    let polls = Mutex::new(0);
+    set_global_tool_dispatcher(Arc::new(move |_, args| {
+        let mut poll = polls.lock().unwrap();
+        *poll += 1;
+        let reply = reply(*poll, args["report_search"] == true);
+        Box::pin(async move { Ok(reply) })
+    }));
+    let (receiver, url) = Receiver::start(&[]).await;
+    let file = std::env::temp_dir().join(format!("wadesk_{name}_{}.json", std::process::id()));
+    std::fs::write(&file, json!({ "urls": [url] }).to_string()).unwrap();
+    let task = tokio::spawn(run_webhook_watcher_task(
+        file.clone(),
+        "hook-secret".into(),
+        "default".into(),
+        "Account 1".into(),
+    ));
+    let limit = tokio::time::timeout(Duration::from_secs(40), async {
+        while receiver.bodies.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    task.abort();
+    let _ = std::fs::remove_file(&file);
+    limit.expect("the watcher must report the message");
+    let body = receiver.bodies.lock().unwrap()[0].clone();
+    body
+}
+
+#[tokio::test]
+async fn watcher_ignores_the_list_during_a_search() {
+    let _turn = TURN.lock().await;
+    let body = first_event("search", |poll, tells_search| {
+        let alice =
+            |unread, preview| json!({"name": "Alice", "unread": unread, "preview": preview});
+        match poll {
+            1 | 2 => json!([alice(1, "ok")]),
+            3 if tells_search => json!({"searching": true}),
+            // Search results: the chat itself and two of its messages.
+            3 => json!([alice(1, "ok"), alice(0, "x"), alice(0, "y")]),
+            4 => json!([alice(1, "ok")]),
+            5 => json!([alice(0, "ok")]),
+            _ => json!([alice(1, "ok")]),
+        }
+    })
+    .await;
+    assert_eq!(
+        (&body["chat"], &body["text"]),
+        (&json!("Alice"), &json!("ok"))
+    );
+}
+
+#[tokio::test]
+async fn polls_are_spaced_after_a_slow_page() {
+    use wadesk::server::mcp::set_global_tool_dispatcher;
+    use wadesk::webhooks::watcher::run_webhook_watcher_task;
+
+    let _turn = TURN.lock().await;
+    let (starts, mut started) = tokio::sync::mpsc::unbounded_channel();
+    set_global_tool_dispatcher(Arc::new(move |_, _| {
+        starts.send(std::time::Instant::now()).unwrap();
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(4500)).await;
+            Ok(json!([]))
+        })
+    }));
+    let file = std::env::temp_dir().join(format!("wadesk_slow_{}.json", std::process::id()));
+    std::fs::write(&file, r#"{"urls":["http://127.0.0.1:9/x"]}"#).unwrap();
+    let args = ["s", "p", "a"].map(String::from);
+    let [secret, profile, account] = args;
+    let task = tokio::spawn(run_webhook_watcher_task(
+        file.clone(),
+        secret,
+        profile,
+        account,
+    ));
+    let first = started.recv().await.unwrap();
+    let second = started.recv().await.unwrap();
+    task.abort();
+    let _ = std::fs::remove_file(&file);
+    // 4.5 s for the reply, then 4 s until the next poll.
+    let gap = second - first;
+    assert!(
+        gap >= Duration::from_millis(8400),
+        "next poll after {gap:?}"
+    );
+}
+
+#[tokio::test]
 async fn watcher_posts_new_messages_with_a_real_time() {
+    let _turn = TURN.lock().await;
     use wadesk::server::mcp::set_global_tool_dispatcher;
     use wadesk::webhooks::watcher::run_webhook_watcher_task;
 

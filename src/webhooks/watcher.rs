@@ -36,16 +36,30 @@ pub struct WebhooksConfig {
 
 impl WebhooksConfig {
     pub fn load_or_default(path: &Path) -> Self {
-        Self::load(path).unwrap_or_default()
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
     }
+}
 
-    /// None if the file exists but cannot be read, for example while an editor is saving it.
-    fn load(path: &Path) -> Option<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Self::default()),
-            Err(_) => None,
+/// Rereads webhooks.json while an editor may be saving it.
+#[derive(Default)]
+pub struct ConfigReader {
+    missing: bool,
+}
+
+impl ConfigReader {
+    /// None means keep the current settings: the file cannot be read, or has only just gone
+    /// missing. Editors may delete a file to replace it, so only a second miss means no URLs.
+    pub fn read(&mut self, path: &Path) -> Option<WebhooksConfig> {
+        let read = std::fs::read(path);
+        let missing = matches!(&read, Err(err) if err.kind() == std::io::ErrorKind::NotFound);
+        let was_missing = std::mem::replace(&mut self.missing, missing);
+        if missing {
+            return was_missing.then(WebhooksConfig::default);
         }
+        serde_json::from_slice(&read.ok()?).ok()
     }
 }
 
@@ -63,12 +77,17 @@ struct ChatHistory {
     rows: usize,
     /// Unread states already seen and not known to have been read since.
     states: VecDeque<State>,
+    /// The last poll that showed this name.
+    last_poll: u64,
 }
 
 impl ChatHistory {
     /// Records the visible chats that share this name and returns those with new messages.
-    fn update<'a>(&mut self, visible: &[&'a ChatItem]) -> Vec<&'a ChatItem> {
+    fn update<'a>(&mut self, visible: &[&'a ChatItem], poll: u64) -> Vec<&'a ChatItem> {
+        let was_away = self.last_poll + 1 < poll;
+        self.last_poll = poll;
         self.rows = self.rows.max(visible.len());
+        let unique = self.rows == 1;
         let all_visible = visible.len() == self.rows && self.counts.len() == self.rows;
         let state = |chat: &ChatItem| -> State {
             let mut hasher = DefaultHasher::new();
@@ -78,12 +97,13 @@ impl ChatHistory {
         let (unread, read): (Vec<&ChatItem>, Vec<&ChatItem>) =
             visible.iter().partition(|chat| chat.unread > 0);
 
-        // The same preview without a badge means the chat was read, so an identical message may
-        // follow. A different preview may be a namesake or a search result. If a namesake is or
-        // was out of view, even the same preview proves nothing.
+        // No badge means the chat was read, so an identical message may follow. The preview may
+        // already be our reply; an empty one may only be a row that is still loading. For shared
+        // names a different preview may be a namesake, and if one is or was out of view, even
+        // the same preview proves nothing.
         let was_read = read.iter().any(|chat| {
             let preview = state(chat).1;
-            self.states.iter().any(|seen| seen.1 == preview)
+            (unique && !chat.preview.is_empty()) || self.states.iter().any(|seen| seen.1 == preview)
         });
         if was_read && all_visible {
             self.states.clear();
@@ -103,7 +123,17 @@ impl ChatHistory {
         fresh.sort_by_key(|chat| std::cmp::Reverse(chat.unread));
         before.sort_by_key(|count| std::cmp::Reverse(*count));
         let mut before = before.into_iter().chain(std::iter::repeat(0));
-        fresh.retain(|chat| before.next().is_some_and(|count| chat.unread > count));
+        let last_preview = self.states.back().map(|seen| seen.1);
+        fresh.retain(|chat| {
+            let count = before.next().unwrap_or(0);
+            // Without a rise, new text means the chat was read and then got a message. An equal
+            // count proves that only after an absence: in view, it is usually "typing…".
+            let replaced = unique
+                && !chat.preview.is_empty()
+                && last_preview != Some(state(chat).1)
+                && (chat.unread < count || was_away);
+            chat.unread > count || replaced
+        });
 
         for chat in &unread {
             let state = state(chat);
@@ -124,13 +154,24 @@ impl ChatHistory {
 pub struct UnreadTracker {
     chats: HashMap<String, ChatHistory>,
     ready: bool,
+    polls: u64,
+    after_search: bool,
 }
 
 impl UnreadTracker {
+    /// Records a poll made during a search. Its rows are results, not the chat list, and may
+    /// linger just after the search is cleared, so the next poll is ignored too.
+    pub fn skip_search(&mut self) {
+        self.polls += 1;
+        self.after_search = true;
+    }
+
     /// Returns the chats with new messages. The list is still loading until a poll adds no
-    /// names to the one before it; until then polls only build the baseline.
+    /// names to the one before it; until then polls only build the baseline. An empty list
+    /// counts as a poll that saw nothing.
     pub fn observe<'a>(&mut self, current: &'a [ChatItem]) -> Vec<&'a ChatItem> {
-        if current.is_empty() {
+        self.polls += 1;
+        if current.is_empty() || std::mem::take(&mut self.after_search) {
             return Vec::new();
         }
         let loaded = self.ready || current.iter().all(|c| self.chats.contains_key(&c.name));
@@ -142,7 +183,7 @@ impl UnreadTracker {
             }
             let visible: Vec<_> = current.iter().filter(|c| c.name == chat.name).collect();
             let history = self.chats.entry(chat.name.clone()).or_default();
-            fresh.extend(history.update(&visible));
+            fresh.extend(history.update(&visible, self.polls));
         }
         if !self.ready {
             self.ready = loaded;
@@ -347,12 +388,13 @@ pub async fn run_webhook_watcher_task(
 
     let mut tracker = UnreadTracker::default();
     let mut sender = WebhookSender::new(client, secret, RETRY_DELAYS);
+    let mut config = ConfigReader::default();
     let mut interval = tokio::time::interval(Duration::from_secs(4));
 
     loop {
         interval.tick().await;
 
-        let Some(cfg) = WebhooksConfig::load(&webhooks_file) else {
+        let Some(cfg) = config.read(&webhooks_file) else {
             continue;
         };
         sender.set_urls(&cfg.urls);
@@ -360,11 +402,18 @@ pub async fn run_webhook_watcher_task(
             continue;
         }
 
-        let Ok(val) =
-            crate::server::mcp::dispatch_tool_call("list_chats", serde_json::json!({})).await
-        else {
+        let args = serde_json::json!({"report_search": true});
+        let reply = crate::server::mcp::dispatch_tool_call("list_chats", args).await;
+        // Count from the reply, so a slow page does not make the next poll follow at once.
+        interval.reset();
+        let Ok(val) = reply else {
+            tracker.observe(&[]);
             continue;
         };
+        if val["searching"] == true {
+            tracker.skip_search();
+            continue;
+        }
         let Ok(chats) = serde_json::from_value::<Vec<ChatItem>>(val) else {
             continue;
         };
