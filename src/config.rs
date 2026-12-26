@@ -33,8 +33,11 @@ impl AppPaths {
             .map(PathBuf::from)
             .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|_| PathBuf::from("."));
-        let config_dir = base_dir.join(APP_NAME);
+        Self::in_dir(base_dir.join(APP_NAME), profile_id)
+    }
 
+    /// Seperti `for_profile`, untuk folder konfigurasi tertentu.
+    pub fn in_dir(config_dir: PathBuf, profile_id: &str) -> Self {
         let user_data_dir = if profile_id == DEFAULT_PROFILE_ID {
             config_dir.join("UserData")
         } else {

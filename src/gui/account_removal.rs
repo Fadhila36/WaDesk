@@ -1,5 +1,6 @@
 //! Menghapus akun beserta sesi WhatsApp-nya. Penghapusan tidak dapat dibatalkan, jadi hanya
-//! `profiles\<id>` milik akun itu yang boleh disentuh dan setiap keraguan berarti menolak.
+//! `profiles\<id>`, `mcp-token-<id>` dan `mcp-<id>.json` milik akun itu yang boleh disentuh
+//! dan setiap keraguan berarti menolak.
 
 use crate::config::{AccountsManifest, AppPaths, DEFAULT_PROFILE_ID};
 use crate::win32::instance::{is_running, SingleInstanceGuard};
@@ -15,6 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// Membuka tautan itu sendiri, dan juga folder.
+const OPEN_ENTRY_ITSELF: u32 = 0x0020_0000 | 0x0200_0000;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 /// Proses WebView2 dapat bertahan sebentar setelah WaDesk untuk akun itu ditutup.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,6 +53,21 @@ fn same_folder(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
+/// File token dan discovery MCP milik akun. Hanya untuk ID yang lolos `check_account`.
+fn mcp_files(config_dir: &Path, id: &str) -> [PathBuf; 2] {
+    let paths = AppPaths::in_dir(config_dir.to_path_buf(), id);
+    [paths.token_file, paths.discovery_file]
+}
+
+/// ID berbeda dapat menghasilkan nama file yang sama, misalnya token `a.json` dan
+/// discovery `token-a`.
+fn share_mcp_files(a: &str, b: &str) -> bool {
+    let names =
+        |id: &str| mcp_files(Path::new(""), id).map(|path| path.to_string_lossy().to_lowercase());
+    let theirs = names(b);
+    names(a).iter().any(|name| theirs.contains(name))
+}
+
 fn check_account(manifest: &AccountsManifest, id: &str, current: &str) -> Result<(), String> {
     if same_folder(id, DEFAULT_PROFILE_ID) {
         return Err("Akun utama tidak dapat dihapus.".into());
@@ -66,9 +84,11 @@ fn check_account(manifest: &AccountsManifest, id: &str, current: &str) -> Result
     if manifest
         .accounts
         .iter()
-        .any(|a| a.id != id && same_folder(&a.id, id))
+        .any(|a| a.id != id && (same_folder(&a.id, id) || share_mcp_files(&a.id, id)))
+        || share_mcp_files(DEFAULT_PROFILE_ID, id)
+        || share_mcp_files(current, id)
     {
-        return Err("Akun lain memakai folder yang sama.".into());
+        return Err("Akun lain memakai folder atau file yang sama.".into());
     }
     Ok(())
 }
@@ -105,6 +125,15 @@ fn session_dir(config_dir: &Path, id: &str) -> Result<Option<PathBuf>, String> {
     }
 }
 
+fn is_in_use(file: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .access_mode(DELETE_ACCESS)
+        .share_mode(0)
+        .custom_flags(OPEN_ENTRY_ITSELF)
+        .open(file)
+        .is_err_and(|e| e.kind() != ErrorKind::NotFound)
+}
+
 /// File pertama yang masih dipakai proses lain. Tautan tidak diikuti.
 fn file_in_use(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     for entry in std::fs::read_dir(dir)? {
@@ -117,39 +146,51 @@ fn file_in_use(dir: &Path) -> std::io::Result<Option<PathBuf>> {
             if let Some(found) = file_in_use(&path)? {
                 return Ok(Some(found));
             }
-        } else if let Err(e) = std::fs::OpenOptions::new()
-            .access_mode(DELETE_ACCESS)
-            .share_mode(0)
-            .open(&path)
-        {
-            if e.kind() != ErrorKind::NotFound {
-                return Ok(Some(path));
-            }
+        } else if is_in_use(&path) {
+            return Ok(Some(path));
         }
     }
     Ok(None)
 }
 
-/// Menghapus folder sesi. Selama masih ada file yang dipakai, tidak ada yang dihapus.
-fn delete_session(dir: &Path, timeout: Duration) -> Result<(), String> {
+/// Menghapus folder sesi, jika ada, lalu file MCP. Selama masih ada yang dipakai program
+/// lain, tidak ada yang dihapus.
+fn delete_data(dir: Option<&Path>, files: &[PathBuf], timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
-    while !matches!(file_in_use(dir), Ok(None)) {
+    let busy = || {
+        if let Some(dir) = dir {
+            if !matches!(file_in_use(dir), Ok(None)) {
+                return Some(dir.to_path_buf());
+            }
+        }
+        files.iter().find(|file| is_in_use(file)).cloned()
+    };
+    while let Some(path) = busy() {
         if Instant::now() >= deadline {
             return Err(format!(
-                "Data sesi masih dipakai program lain. Belum ada yang dihapus. Tunggu sebentar, lalu coba lagi.\nLokasi: {}",
-                dir.display()
+                "Data akun masih dipakai program lain. Belum ada yang dihapus. Tunggu sebentar, lalu coba lagi.\nLokasi: {}",
+                path.display()
             ));
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    // remove_dir_all removes links themselves and never follows them.
-    let result = std::fs::remove_dir_all(dir);
-    match std::fs::symlink_metadata(dir) {
+    // remove_dir_all and remove_file remove links themselves and never follow them.
+    if let Some(dir) = dir {
+        check_deleted(dir, std::fs::remove_dir_all(dir))?;
+    }
+    for file in files {
+        check_deleted(file, std::fs::remove_file(file))?;
+    }
+    Ok(())
+}
+
+fn check_deleted(path: &Path, result: std::io::Result<()>) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         _ => Err(format!(
-            "Data sesi tidak terhapus seluruhnya, sebagian mungkin masih ada: {}.\nLokasi: {}\nAkun tetap ada di daftar supaya Anda dapat mencoba lagi.",
-            result.err().map_or("folder masih ada".into(), |e| e.to_string()),
-            dir.display()
+            "Data akun tidak terhapus seluruhnya, sebagian mungkin masih ada: {}.\nLokasi: {}\nAkun tetap ada di daftar supaya Anda dapat mencoba lagi.",
+            result.err().map_or("masih ada".into(), |e| e.to_string()),
+            path.display()
         )),
     }
 }
@@ -158,8 +199,8 @@ fn still_running(name: &str) -> String {
     format!("Akun \"{name}\" masih berjalan. Klik kanan ikon WaDesk akun itu di dekat jam, pilih Keluar, lalu hapus lagi. Belum ada yang dihapus.")
 }
 
-/// Menghapus sesi lalu entri akunnya. Mutex akun dipegang selama itu, supaya akun tidak dapat
-/// dibuka di tengah penghapusan. Entri hanya hilang jika seluruh sesi sudah terhapus.
+/// Menghapus sesi dan file MCP, lalu entri akunnya. Mutex akun dipegang selama itu, supaya akun tidak dapat
+/// dibuka di tengah penghapusan. Entri hanya hilang jika semuanya sudah terhapus.
 fn remove_account(
     config_dir: &Path,
     accounts_file: &Path,
@@ -175,12 +216,11 @@ fn remove_account(
     if !guard.is_primary() {
         return Err(still_running(name));
     }
-    if let Some(dir) = session_dir(config_dir, id)? {
-        delete_session(&dir, timeout)?;
-    }
+    let dir = session_dir(config_dir, id)?;
+    delete_data(dir.as_deref(), &mcp_files(config_dir, id), timeout)?;
     AccountsManifest::update(accounts_file, |m| m.remove(id))
         .map(|(manifest, _)| manifest)
-        .map_err(|e| format!("Sesi sudah dihapus, tetapi akun masih ada di daftar: {e}"))
+        .map_err(|e| format!("Data akun sudah dihapus, tetapi akun masih ada di daftar: {e}"))
 }
 
 fn confirmation(name: &str) -> String {
@@ -360,11 +400,22 @@ mod tests {
     fn deletes_only_the_session_of_that_account() {
         let (gone, kept) = (unique("gone"), unique("kept"));
         let sandbox = Sandbox::new(&[&gone, &kept, "current"]);
-        let token = sandbox.config().join(format!("mcp-token-{gone}"));
-        let discovery = sandbox.config().join(format!("mcp-{gone}.json"));
-        std::fs::write(&token, "token").unwrap();
-        std::fs::write(&discovery, "{}").unwrap();
-        let mut read_only = std::fs::metadata(&token).unwrap().permissions();
+        let config = sandbox.config();
+        let own = [format!("mcp-token-{gone}"), format!("mcp-{gone}.json")];
+        let others = [
+            "mcp-token".to_string(),
+            "mcp.json".to_string(),
+            format!("mcp-token-{kept}"),
+            format!("mcp-{kept}.json"),
+            format!("mcp-token-{gone}2"),
+            format!("webhook-secret-{gone}"),
+        ];
+        for name in own.iter().chain(&others) {
+            std::fs::write(config.join(name), name).unwrap();
+        }
+        let mut read_only = std::fs::metadata(config.join("mcp.json"))
+            .unwrap()
+            .permissions();
         read_only.set_readonly(true);
         let locked = sandbox.profile(&gone).join("read-only");
         std::fs::write(&locked, "").unwrap();
@@ -379,8 +430,50 @@ mod tests {
             assert_eq!(std::fs::read_to_string(cookies).unwrap(), id);
         }
         assert!(sandbox.config().join("UserData").is_dir());
-        assert!(token.is_file() && discovery.is_file());
+        for name in &own {
+            assert!(!config.join(name).exists(), "{name}");
+        }
+        for name in &others {
+            assert_eq!(&std::fs::read_to_string(config.join(name)).unwrap(), name);
+        }
         sandbox.assert_outside_kept();
+    }
+
+    #[test]
+    fn a_retry_deletes_token_files_after_the_folder_is_gone() {
+        let id = unique("retry");
+        let sandbox = Sandbox::new(&[&id]);
+        let [token, discovery] = mcp_files(&sandbox.config(), &id);
+        assert!(token.starts_with(&sandbox.0) && discovery.starts_with(&sandbox.0));
+        std::fs::write(&token, "token").unwrap();
+        // A folder in place of the file makes deleting it fail after the session is gone.
+        std::fs::create_dir(&discovery).unwrap();
+        let error = sandbox.remove(&id).unwrap_err();
+        assert!(error.contains("tidak terhapus seluruhnya"), "{error}");
+        assert!(error.contains(&discovery.display().to_string()), "{error}");
+        assert!(!sandbox.profile(&id).exists() && sandbox.listed(&id));
+
+        std::fs::remove_dir(&discovery).unwrap();
+        std::fs::write(&discovery, "{}").unwrap();
+        let open = std::fs::File::open(&discovery).unwrap();
+        let error = sandbox.remove(&id).unwrap_err();
+        assert!(error.contains("Belum ada yang dihapus"), "{error}");
+        assert!(discovery.is_file() && sandbox.listed(&id));
+        drop(open);
+        sandbox.remove(&id).unwrap();
+        assert!(!discovery.exists() && !token.exists() && !sandbox.listed(&id));
+    }
+
+    #[test]
+    fn accounts_sharing_a_token_file_name_are_refused() {
+        let sandbox = Sandbox::new(&["a.json", "token-a"]);
+        let shared = sandbox.config().join("mcp-token-a.json");
+        std::fs::write(&shared, "shared").unwrap();
+        for id in ["a.json", "token-a"] {
+            assert!(sandbox.remove(id).is_err());
+            assert!(sandbox.listed(id) && sandbox.profile(id).is_dir());
+        }
+        assert!(shared.is_file());
     }
 
     #[test]
