@@ -2,7 +2,8 @@
 <meta charset="utf-8">
 <title>WaDesk UI regressions</title>
 <pre id="results"></pre>
-<div id="pane-side"></div>
+<div id="search" data-testid="chat-list-search"><div contenteditable="true"></div></div>
+<div id="pane-side" style="height:200px;overflow-y:auto;position:relative"></div>
 <div id="main"><header><span title="Rina">Rina</span></header>
 <footer><div contenteditable="true"></div><button aria-label="Send">Send</button></footer></div>
 <script>
@@ -12,40 +13,308 @@ window.addEventListener('unhandledrejection', event => {
 });
 window.chrome = window.chrome || {};
 window.chrome.webview = {postMessage: message => messages.push(message)};
+// Loaded with the page: waiting for a decode later would let the virtual clock run out.
+const original = new Image();
+{
+    const canvas = document.createElement('canvas');
+    canvas.width = 100;
+    canvas.height = 50;
+    original.src = canvas.toDataURL('image/png');
+}
 </script>
 <script src="../src/assets/scripts/privacy.js"></script>
 <script src="../src/assets/scripts/overlay.js"></script>
 <script src="../src/assets/scripts/updater.js"></script>
 <script src="../src/assets/scripts/agent.js"></script>
 <script>
-document.addEventListener('DOMContentLoaded', async () => {
+window.addEventListener('load', async () => {
     const results = document.querySelector('#results');
     let fails = 0;
     function check(condition, name) {
         if (!condition) fails++;
         results.textContent += (condition ? 'PASS ' : 'FAIL ') + name + '\n';
     }
-    async function call(fn, args = {}) {
-        const id = String(messages.length);
-        await window.wadeskAgent.call(id, fn, JSON.stringify(args));
+    async function call(fn, args = {}, deadline = Date.now() + 15000) {
+        const id = 'call-' + messages.length;
+        await window.wadeskAgent.call(id, fn, JSON.stringify(args), deadline);
         return messages.find(m => m.id === id).result;
     }
     const pane = document.querySelector('#pane-side');
-    let clicked = '';
-    for (const name of ['Rina Kantor','Rina']) {
-        const row = document.createElement('div');
-        row.dataset.testid = 'cell-frame-container';
-        row.role = 'listitem';
-        row.innerHTML = '<div data-testid="cell-frame-title"><span>' + name + '</span></div>';
-        row.onclick = () => { clicked = name; };
-        pane.append(row);
+    const searchHost = document.querySelector('#search');
+    const search = searchHost.firstChild;
+    const title = document.querySelector('#main header span');
+    const ROW = 40;
+    let chats = [], plainRows = false, frozen = false, clicked = null, shown = [], searchResponds = true;
+    // Virtualised like the real list: only rows near the viewport exist in the DOM.
+    function draw() {
+        pane.querySelectorAll('[role=listitem]').forEach(row => row.remove());
+        const first = Math.floor(pane.scrollTop / ROW), last = Math.ceil((pane.scrollTop + pane.clientHeight) / ROW);
+        shown.slice(first, last).forEach((chat, i) => {
+            const row = document.createElement('div');
+            if (!plainRows) row.dataset.testid = 'cell-frame-container';
+            row.role = 'listitem';
+            row.style.cssText = 'position:absolute;height:40px;top:' + (first + i) * ROW + 'px';
+            row.innerHTML = plainRows ? '<span></span>' : '<div data-testid="cell-frame-title"><span></span></div>';
+            const label = row.querySelector('span');
+            label.textContent = label.title = chat.name;
+            row.onclick = () => { clicked = chat; title.title = title.textContent = chat.name; };
+            pane.append(row);
+        });
     }
+    function filter() {
+        const text = search.textContent.trim().toLowerCase();
+        shown = chats.filter(chat => chat.name.toLowerCase().includes(text) && !(text && chat.pending));
+        spacer.style.height = shown.length * ROW + 'px';
+        draw();
+    }
+    const spacer = document.createElement('div');
+    pane.append(spacer);
+    pane.addEventListener('scroll', () => frozen || draw());
+    search.addEventListener('input', () => setTimeout(() => searchResponds && filter(), 100));
+    function setChats(names) {
+        chats = names.map((name, index) => ({name, index}));
+        clicked = null;
+        search.textContent = '';
+        pane.scrollTop = 0;
+        filter();
+    }
+    const filler = count => Array.from({length: count}, (_, i) => 'Filler ' + i);
+
+    setChats(['Rina Kantor', 'Rina']);
+    title.title = title.textContent = 'Doni';
     const opened = await call('open_chat', {name:'Rina'});
-    check(opened.opened && clicked === 'Rina', 'exact match before partial match');
-    pane.append(pane.lastChild.cloneNode(true));
-    check(!(await call('open_chat',{name:'Rina'})).opened, 'reject ambiguous recipient');
-    for (const row of pane.children) delete row.dataset.testid;
+    check(opened.opened && clicked.index === 1, 'exact match before partial match');
+    check(!search.textContent, 'search cleared after success');
+    setChats(['Rina Kantor', 'Rina', 'Rina']);
+    let result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked && result.error === 'ambiguous chat name', 'reject ambiguous recipient');
+    check(!search.textContent, 'search cleared after ambiguity');
+
+    setChats(['Rina', ...filler(30), 'Rina']);
+    title.title = title.textContent = 'Rina';
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked && result.error === 'ambiguous chat name', 'off-screen namesake is ambiguous, even for the active chat');
+    setChats(['Budi', ...Array.from({length: 20}, (_, i) => 'Budi ' + i), 'Budi']);
+    result = await call('open_chat', {name:'Budi'});
+    check(!result.opened && !clicked && result.error === 'ambiguous chat name', 'namesake below the rendered results is ambiguous');
+    frozen = true;
+    setChats(['Budi', ...Array.from({length: 20}, (_, i) => 'Budi ' + i), 'Budi']);
+    result = await call('open_chat', {name:'Budi'});
+    check(!result.opened && !clicked && result.error === 'chat list did not finish loading', 'rows that never render fail closed');
+    frozen = false;
+    setChats([...Array.from({length: 20}, (_, i) => 'Budi ' + i), 'Budi', ...Array.from({length: 9}, (_, i) => 'Budi b' + i)]);
+    result = await call('open_chat', {name:'Budi'});
+    check(result.opened && clicked.index === 20, 'unique match below the rendered results opens');
+    setChats(['Rina', ...filler(30), 'Rina']);
+    chats[31].pending = true;
+    search.addEventListener('input', () => setTimeout(() => { chats[31].pending = false; filter(); }, 450), {once:true});
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked, 'late namesake is noticed before opening');
+
+    setChats([...filler(30), 'Sari']);
+    pane.scrollTop = 120;
+    result = await call('open_chat', {name:'Nobody'});
+    check(result.error === 'exact chat not found' && !search.textContent, 'search cleared after a miss');
+    check(pane.scrollTop === 120, 'list position restored');
+    result = await call('open_chat', {name:'Sari'});
+    check(result.opened && clicked.name === 'Sari', 'lookup works after a miss');
+
+    setChats(['Rina']);
+    search.textContent = 'my search';
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked && search.textContent === 'my search', 'user search text is kept');
+    setChats(['Rina']);
+    setTimeout(() => { search.textContent += ' x'; }, 300);
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked && search.textContent === 'Rina x', 'text typed during lookup is kept');
+    setChats(['Rina']);
+    searchHost.remove();
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked, 'no search box fails closed');
+    pane.before(searchHost);
+
+    setChats(['Rina']);
+    for (const [deadline, name] of [[Date.now() - 1, 'a late'], [undefined, 'an undated'], [NaN, 'an invalid'], [Date.now() + 3600000, 'a far-dated']]) {
+        const late = {name:'Rina', deadline:Date.now() + 9000};
+        result = await window.wadeskAgent.call('late', 'open_chat', JSON.stringify(late), deadline).then(() => messages.pop().result);
+        check(!result.opened && !clicked && !search.textContent, name + ' lookup does nothing');
+    }
+    result = await call('open_chat', {name:'Rina'}, Date.now() + 700);
+    check(!result.opened && !clicked && !search.textContent, 'lookup that expires midway clicks nothing and clears its text');
+
+    // The box shows emoji as images without any text alternative.
+    const emojify = () => {
+        if (!search.textContent.includes('\u{1F642}')) return;
+        search.innerHTML = search.textContent.replace('\u{1F642}', '<img src="data:,x">');
+    };
+    search.addEventListener('input', emojify);
+    setChats(['Rina \u{1F642}', 'Sari']);
+    result = await call('open_chat', {name:'Rina \u{1F642}'});
+    check(result.opened && !search.childNodes.length, 'search shown with emoji images is cleared');
+    result = await call('open_chat', {name:'Sari'});
+    check(result.opened && clicked.name === 'Sari', 'lookup works after an emoji name');
+    setChats(['Rina \u{1F642}', 'Sari']);
+    setTimeout(() => search.append('x'), 300);
+    result = await call('open_chat', {name:'Rina \u{1F642}'});
+    check(!result.opened && !clicked && search.textContent.includes('x') && !!search.querySelector('img') && !!result.warning, 'user edit after an emoji name is kept');
+    search.removeEventListener('input', emojify);
+
+    // Some editors show nothing at first and render the text a moment later.
+    let renders = 0;
+    const renderLater = event => {
+        if (event.inputType !== 'insertText') return;
+        const html = search.textContent.replace('\u{1F642}', '<img src="data:,x" alt="\u{1F642}">');
+        search.replaceChildren();
+        setTimeout(() => { renders++; search.innerHTML = html; filter(); }, 200);
+    };
+    search.addEventListener('input', renderLater);
+    for (const name of ['Sari', 'Rina \u{1F642}']) {
+        setChats(['Rina \u{1F642}', 'Sari', 'Doni']);
+        renders = 0;
+        result = await call('open_chat', {name});
+        check(renders === 1 && result.opened && clicked.name === name && !search.textContent && !search.querySelector('img'), 'text rendered later is used and cleared: ' + name.replace('\u{1F642}', '(emoji)'));
+    }
+    search.removeEventListener('input', renderLater);
+
+    // A second match turns up while the results are being checked, after they had settled.
+    setChats([...Array.from({length: 40}, (_, i) => 'Budi ' + i), 'Budi', 'Budi']);
+    chats[41].pending = true;
+    let armed = true;
+    const reveal = () => {
+        if (!armed || !search.textContent || pane.scrollTop < 1000) return;
+        armed = false;
+        chats[41].pending = false;
+        chats.unshift(chats.pop());
+        filter();
+    };
+    pane.addEventListener('scroll', reveal);
+    result = await call('open_chat', {name:'Budi'});
+    check(!armed && !result.opened && !clicked, 'namesake that arrives behind the scan is noticed');
+    pane.removeEventListener('scroll', reveal);
+    setChats(['Rina', 'Sari', 'Rina']);
+    chats[2].pending = true;
+    search.addEventListener('input', () => setTimeout(() => { chats[2].pending = false; filter(); }, 1300), {once:true});
+    result = await call('open_chat', {name:'Rina'});
+    check(!result.opened && !clicked, 'namesake that arrives after 1.3 s is noticed');
+
+    // Search is slow and an incoming message reorders the unfiltered list meanwhile.
+    for (const names of [['Doni', 'Sari', 'Rina'], ['Doni', 'Rina', ...filler(30)]]) {
+        setChats(names);
+        searchResponds = false;
+        setTimeout(() => { chats.unshift(chats.pop()); shown = chats.slice(); draw(); }, 200);
+        result = await call('open_chat', {name:'Rina'});
+        check(!result.opened && !clicked && result.error === 'chat search did not settle', 'reordered list is not taken for results (' + names.length + ' chats)');
+        searchResponds = true;
+        filter();
+    }
+
+    plainRows = true;
+    setChats(['Rina Kantor', 'Rina', 'Rina']);
     check((await call('list_chats')).length === 3, 'fallback list selector');
+    plainRows = false;
+    setChats(['Rina', 'Sari']);
+    const watch = {report_search: true};
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const isRecent = reply => reply.searching === true && reply.box_has_text === false;
+    await wait(3100);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll reads the chat list');
+    // The next poll often runs right after a lookup, so sends in a row must not stop detection.
+    for (const name of ['Sari', 'Rina', 'Nobody', 'Sari', 'Rina']) {
+        result = await call('open_chat', {name});
+        check(result.opened === (name !== 'Nobody') && (await call('list_chats', watch)).length === 2, 'webhook poll reads the list right after our own search for ' + name);
+        await wait(1000);
+    }
+    // Runs once our own text has been cleared again.
+    const whenCleared = action => {
+        const onInput = () => {
+            if (search.textContent) return;
+            search.removeEventListener('input', onInput);
+            action();
+        };
+        search.addEventListener('input', onInput);
+    };
+    const type = text => {
+        search.textContent = text;
+        search.dispatchEvent(new Event('input', {bubbles: true}));
+    };
+    // Each case leaves results on screen, or cannot tell that they are gone.
+    const pauses = async (names, name, reason, during = () => {}) => {
+        setChats(names);
+        await wait(3100);
+        during();
+        await call('open_chat', {name});
+        check(isRecent(await call('list_chats', watch)), 'webhook poll skips results left by our own search: ' + reason);
+        searchResponds = true;
+        filter();
+        await wait(3100);
+        check(Array.isArray(await call('list_chats', watch)), 'webhook poll resumes after our own search: ' + reason);
+    };
+    await pauses(['Rina', 'Sari'], 'Sari', 'still on screen', () => whenCleared(() => { searchResponds = false; }));
+    await pauses(['Rina Kantor', 'Rina', ...filler(30)], 'Rina', 'redrawn', () => whenCleared(() => {
+        searchResponds = false;
+        shown.reverse();
+        draw();
+    }));
+    await pauses(['Rina Kantor', 'Rina'], 'Rina', 'same as the list');
+    let changes;
+    await pauses(['Rina', 'Sari'], 'Sari', 'never settled', () => {
+        changes = setInterval(() => { chats.length === 2 ? chats.push({name: 'Sari 2'}) : chats.pop(); filter(); }, 300);
+        whenCleared(() => { clearInterval(changes); chats.length = 2; });
+    });
+    await pauses(['Rina', 'Sari'], 'Sari', 'cleared by the user', () => setTimeout(() => type(''), 500));
+    await pauses(['Rina', 'Sari'], 'Sari', 'user searches before the list is back', () => whenCleared(() => {
+        searchResponds = false;
+        setTimeout(() => type('Rina'), 200);
+        setTimeout(() => { type(''); filter(); }, 400);
+    }));
+    setChats(['Rina', 'Sari']);
+    await wait(3100);
+    type('Rina');
+    await wait(100);
+    type('');
+    filter();
+    check((await call('open_chat', {name:'Sari'})).opened && isRecent(await call('list_chats', watch)), 'our own search keeps the pause of a user search before it');
+    await wait(3100);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after both searches');
+    setTimeout(() => { search.textContent += ' x'; }, 500);
+    result = await call('open_chat', {name:'Sari'});
+    const during = await call('list_chats', watch);
+    check(!!result.warning && during.searching === true && during.box_has_text === true, 'webhook poll reports text the user typed during our own search');
+    search.textContent = '';
+    filter();
+    await wait(3100);
+    for (const [type, held] of [['input', 100], ['keyup', 3500]]) {
+        search.textContent = 'Rina';
+        search.dispatchEvent(new Event(type, {bubbles: true}));
+        await wait(held);
+        search.textContent = '';
+        filter();
+        check(isRecent(await call('list_chats', watch)), 'webhook poll notices a search that ended before it, after ' + type);
+        await wait(3100);
+        check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after that search');
+    }
+    const panel = document.createElement('div');
+    panel.innerHTML = '<div data-testid="cell-frame-container"><div data-testid="cell-frame-title"><span title="Rina">Rina</span></div></div>';
+    document.body.append(panel);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll ignores rows outside the chat list');
+    check((await call('list_chats')).length === 3, 'public list_chats still reads the whole page');
+    pane.id = 'renamed';
+    check((await call('list_chats', watch)).length === 3, 'webhook poll reads the whole page without a chat list');
+    pane.id = 'pane-side';
+    panel.remove();
+    for (const text of ['Rina', '<img src="data:,x">']) {
+        search.innerHTML = text;
+        result = await call('list_chats', watch);
+        check(result.searching === true && result.box_has_text === true, 'webhook poll reports a search: ' + (text === 'Rina' ? 'text' : 'emoji image'));
+        const listed = await call('list_chats');
+        check(listed.length === 2 && Object.keys(listed[0]).join() === 'name,preview,unread,active', 'public list_chats keeps its shape during a search');
+    }
+    searchHost.remove();
+    await wait(3100);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll works without a search box');
+    pane.before(searchHost);
+    search.textContent = '';
+    title.title = title.textContent = 'Rina';
     const input = document.querySelector('footer div');
     input.textContent = 'draft';
     let clicks = 0;
@@ -55,21 +324,87 @@ document.addEventListener('DOMContentLoaded', async () => {
     input.textContent = '';
     await call('send_message',{text:'test',chat:'Doni'});
     check(!clicks && !input.textContent,'reject changed recipient');
-    pane.lastChild.remove();
+    for (const deadline of [Date.now() - 1, undefined, Date.now() + 3600000]) {
+        await window.wadeskAgent.call('late', 'send_message', JSON.stringify({text:'late',chat:'Rina',deadline:Date.now() + 9000}), deadline);
+        result = messages.pop().result;
+        check(!result.ok && !clicks && !input.textContent, 'expired send does nothing');
+    }
+    const sendButton = document.querySelector('footer button');
+    sendButton.remove();
+    setTimeout(() => document.querySelector('footer').append(sendButton), 600);
+    result = await call('send_message',{text:'late',chat:'Rina'}, Date.now() + 300);
+    check(!result.ok && !clicks && !input.textContent,'send that expires midway clicks nothing and leaves no text');
+    sendButton.remove();
+    result = await call('send_message',{text:'first',chat:'Rina'});
+    check(!result.ok && !input.textContent,'failed send removes its own text');
+    result = await call('send_message',{text:'a\n\nb',chat:'Rina'});
+    check(!result.ok && !input.textContent,'failed multi-line send removes its own text');
+    setTimeout(() => input.append(' and mine'), 300);
+    result = await call('send_message',{text:'first',chat:'Rina'});
+    check(!result.ok && input.textContent==='first and mine','failed send keeps user edits');
+    input.textContent = '';
+    setTimeout(() => { title.title = title.textContent = 'Doni'; }, 300);
+    result = await call('send_message',{text:'first',chat:'Rina'});
+    check(!result.ok && input.textContent==='first' && result.error.includes('may remain'),'changed chat is left alone');
+    title.title = title.textContent = 'Rina';
+    input.textContent = '';
+    document.querySelector('footer').append(sendButton);
+    sendButton.onclick = () => clicks++;
+    result = await call('send_message',{text:'pending',chat:'Rina'});
+    check(!result.ok && clicks===1 && input.textContent==='pending','unconfirmed submission is never cleared');
+    input.textContent = '';
+    clicks = 0;
     document.querySelector('footer button').onclick = () => { clicks++; input.textContent = ''; };
     const sent = await call('send_message',{text:'halo',chat:'Rina'});
     check(sent.ok && sent.status==='submitted' && clicks === 1,'submit once after checking recipient');
+
+    // The composer shows emoji as images, with or without a text alternative.
+    let emoji = '', sentHtml = [], leftover = '';
+    const showEmoji = () => {
+        if (input.textContent.includes('\u{1F642}')) input.innerHTML = input.innerHTML.replaceAll('\u{1F642}', emoji);
+    };
+    input.addEventListener('input', showEmoji);
+    sendButton.onclick = () => { sentHtml.push(input.innerHTML); input.innerHTML = leftover; };
+    async function sendEmoji(image, text) {
+        emoji = image;
+        sentHtml = [];
+        input.textContent = '';
+        return call('send_message', {text, chat:'Rina'});
+    }
+    const smile = '<img src="data:,x" alt="\u{1F642}">';
+    for (const text of ['hi \u{1F642} there', '\u{1F642}', 'a\nb \u{1F642}\n\nc \u{1F642}']) {
+        result = await sendEmoji(smile, text);
+        check(result.ok && sentHtml.length === 1 && sentHtml[0].includes('<img'), 'emoji image is sent: ' + JSON.stringify(text).replaceAll('\u{1F642}', '(emoji)'));
+    }
+    result = await sendEmoji('<img src="data:,x" data-plain-text="\u{1F642}">', 'hi \u{1F642}');
+    check(result.ok && sentHtml.length === 1, 'emoji image with plain text data is sent');
+    result = await sendEmoji('<br>' + smile, 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'added line break is refused and cleaned up');
+    result = await sendEmoji('<img src="data:,x">', 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'emoji image without text is refused and cleaned up');
+    result = await sendEmoji('<img src="data:,x" alt="\u{1F641}">', 'hi \u{1F642}');
+    check(!result.ok && !sentHtml.length && !input.childNodes.length, 'different emoji image is refused and cleaned up');
+    sendButton.remove();
+    setTimeout(() => input.append('mine'), 300);
+    result = await sendEmoji(smile, 'hi \u{1F642}');
+    check(!result.ok && input.textContent.endsWith('mine') && !!input.querySelector('img'), 'user edit after an emoji image is kept');
+    setTimeout(() => { input.innerHTML = input.innerHTML.replace('data:,x', 'data:,y'); }, 300);
+    result = await sendEmoji(smile, 'hi \u{1F642}');
+    check(!result.ok && !input.childNodes.length, 'redrawn emoji image is still cleaned up');
+    document.querySelector('footer').append(sendButton);
+    result = await sendEmoji(smile, 'a\nb');
+    check(result.ok && sentHtml.length === 1, 'plain multi-line text is sent');
+    for (leftover of [smile, '<img src="data:,x">']) {
+        result = await sendEmoji(smile, 'hello');
+        check(!result.ok && sentHtml.length === 1 && input.innerHTML === leftover, 'image left after the click is unconfirmed and kept');
+    }
+    input.removeEventListener('input', showEmoji);
+    input.textContent = '';
     check(!!(await call('read_messages',{limit:-1})).error, 'invalid message limit');
     const image = document.createElement('div');
     image.className = 'message-in';
-    const canvas = document.createElement('canvas');
-    canvas.width = 100;
-    canvas.height = 50;
-    const original = new Image();
-    original.src = canvas.toDataURL('image/png');
     image.append(original);
     document.body.append(image);
-    await original.decode();
     const media = (await call('read_messages',{max_media_size:40})).messages[0].media;
     check(media?.data_url?.startsWith('data:'+media.mime_type+';'), 'thumbnail MIME');
     const jpeg = Uint8Array.from(atob(media.data_url.split(',')[1]),c=>c.charCodeAt(0));
@@ -87,17 +422,35 @@ document.addEventListener('DOMContentLoaded', async () => {
     check(document.documentElement.dataset.wadeskPrivacy==='on','auto blur after inactivity');
     window.wadeskSetAutoBlur(false,30);
     check(!document.documentElement.dataset.wadeskPrivacy,'disable clears automatic blur');
-    window.wadeskOverlay.open();
+    function press(key, init = {}) {
+        const event = new KeyboardEvent('keydown',{key,ctrlKey:true,bubbles:true,cancelable:true,...init});
+        input.dispatchEvent(event);
+        return event.defaultPrevented;
+    }
+    const count = type => messages.filter(m=>m.type===type).length;
+    input.addEventListener('keydown', event => event.stopPropagation());
+    check(press('m') && count('minimize_to_tray')===1,'Ctrl+M minimizes once from the composer');
+    check(press('m',{repeat:true}) && count('minimize_to_tray')===1,'held Ctrl+M is ignored');
+    check(!press('m',{altKey:true}) && !press('m',{ctrlKey:false}) && count('minimize_to_tray')===1,'Ctrl+M needs exact modifiers');
+    check(press('P',{shiftKey:true}) && count('privacy_toggle')===1,'Ctrl+Shift+P toggles once');
+    check(press('P',{shiftKey:true,repeat:true}) && count('privacy_toggle')===1,'held Ctrl+Shift+P is ignored');
+    window.wadeskPrivacy.set(false);
+    check(press('A',{shiftKey:true}) && count('get_accounts')===1,'Ctrl+Shift+A opens accounts once');
+    check(press('A',{shiftKey:true,repeat:true}) && count('get_accounts')===1,'held Ctrl+Shift+A is ignored');
     window.wadeskRenderAccounts([{id:'work',name:'A <b>Work</b>'}],'work');
     const accounts = document.getElementById('wadesk-overlay-root').shadowRoot;
     check(accounts.querySelector('.active .wadesk-row-name').textContent==='A <b>Work</b>', 'literal account name');
     check(!accounts.querySelector('.active .delete'),'protect active account');
+    window.wadeskRenderAccounts([{id:'default',name:'Utama'},{id:'work',name:'Kantor'},{id:'old',name:'Lama'}],'work');
+    accounts.querySelector('.delete').click();
+    check(accounts.querySelectorAll('.delete').length===1 && messages.at(-1).type==='remove_account' && messages.at(-1).id==='old' && count('switch_account')===0,'delete asks the app to confirm and remove only that account');
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     check(!accounts.querySelector('.wadesk-backdrop.show'), 'Escape closes accounts');
     const update = document.getElementById('wadesk-update-root').shadowRoot;
     const button = id => update.getElementById('wadesk-btn-'+id);
     const data = {latestVersion:'2.0.0', isReady:true};
     window.wadeskShowUpdateModal(data);
+    check(update.getElementById('wadesk-subtext').textContent.includes('Semua akun WaDesk akan ditutup'), 'install warns that all accounts close');
     button('close').click();
     window.wadeskShowUpdateModal(data);
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));

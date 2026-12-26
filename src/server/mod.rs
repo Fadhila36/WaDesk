@@ -30,17 +30,17 @@ pub struct ServerHandle {
     pub port: u16,
 }
 
-pub async fn start_loopback_server(token: String, paths: &AppPaths) -> Result<ServerHandle> {
+pub async fn start_loopback_server(
+    token: String,
+    webhook_secret: &str,
+    paths: &AppPaths,
+) -> Result<ServerHandle> {
     let state = ServerState {
         token: token.clone(),
         pacer: Arc::new(SendPacer::default()),
     };
 
-    let app = Router::new()
-        .route("/mcp", post(mcp_handler))
-        .route("/send", post(send_handler))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+    let app = router(state);
 
     // Coba bind port default 5987 terlebih dahulu
     let listener =
@@ -56,7 +56,7 @@ pub async fn start_loopback_server(token: String, paths: &AppPaths) -> Result<Se
     let url = format!("http://{}/mcp", addr);
 
     // Tulis endpoint discovery
-    write_mcp_discovery(&paths.discovery_file, &url, &token)?;
+    write_mcp_discovery(&paths.discovery_file, &url, &token, webhook_secret)?;
 
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app).await {
@@ -68,6 +68,14 @@ pub async fn start_loopback_server(token: String, paths: &AppPaths) -> Result<Se
         addr,
         port: addr.port(),
     })
+}
+
+fn router(state: ServerState) -> Router {
+    Router::new()
+        .route("/mcp", post(mcp_handler))
+        .route("/send", post(send_handler))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
 }
 
 async fn mcp_handler(
@@ -83,6 +91,22 @@ async fn mcp_handler(
 
     if !TokenManager::verify_bearer(&state.token, auth_header) {
         return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
+    if req.id.is_none() {
+        // MCP 2025-06-18: a notification gets 202 with no body and never a JSON-RPC response.
+        if req.method.starts_with("notifications/") {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        // Anything else is a request, which must have an ID. Do not run it.
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "error": { "code": -32600, "message": "Request id is required" }
+            })),
+        )
+            .into_response();
     }
 
     let resp = handle_json_rpc(req).await;
@@ -137,6 +161,60 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Mutex;
+
+    async fn serve() -> String {
+        let state = ServerState {
+            token: "demo".into(),
+            pacer: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+        url
+    }
+
+    async fn post_mcp(url: &str, token: &str, body: serde_json::Value) -> (u16, String) {
+        let response = reqwest::Client::new()
+            .post(url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (response.status().as_u16(), response.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn notifications_get_an_empty_202() {
+        let url = serve().await;
+        for method in ["notifications/initialized", "notifications/cancelled"] {
+            let body = json!({"jsonrpc": "2.0", "method": method});
+            let reply = post_mcp(&url, "demo", body.clone()).await;
+            assert_eq!(reply, (202, String::new()), "{method}");
+            assert_eq!(post_mcp(&url, "wrong", body).await.0, 401);
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_without_an_id_are_rejected() {
+        let url = serve().await;
+        let body = json!({"jsonrpc": "2.0", "method": "tools/list"});
+        let (status, text) = post_mcp(&url, "demo", body).await;
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status, 400);
+        assert_eq!(reply["error"]["code"], -32600);
+        assert!(reply.get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn ping_returns_an_empty_result() {
+        let url = serve().await;
+        let body = json!({"jsonrpc": "2.0", "id": "123", "method": "ping"});
+        let (status, text) = post_mcp(&url, "demo", body).await;
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(reply, json!({"jsonrpc": "2.0", "id": "123", "result": {}}));
+    }
 
     #[tokio::test]
     async fn send_requires_confirmed_target_and_propagates_failure() {

@@ -62,3 +62,32 @@ fn test_dpapi_encryption() {
         "Decrypted data must match original plaintext"
     );
 }
+
+#[test]
+fn webhook_secret_is_persistent_and_never_the_mcp_token() {
+    let dir = std::env::temp_dir().join(format!("wadesk_hook_{:016x}", rand::random::<u64>()));
+    let token_path = dir.join("mcp-token");
+    let secret_path = dir.join("webhook-secret");
+    let token = TokenManager::get_or_create_token(&token_path).unwrap();
+
+    let secret = TokenManager::get_or_create_webhook_secret(&secret_path, &token).unwrap();
+    assert_eq!(secret.len(), 64);
+    assert_ne!(secret, token);
+    let again = TokenManager::get_or_create_webhook_secret(&secret_path, &token).unwrap();
+    assert_eq!(secret, again);
+    #[cfg(windows)]
+    assert_ne!(std::fs::read(&secret_path).unwrap(), secret.as_bytes());
+
+    // A copied token file must not turn the secret into the token.
+    std::fs::copy(&token_path, &secret_path).unwrap();
+    let replaced = TokenManager::get_or_create_webhook_secret(&secret_path, &token).unwrap();
+    assert_ne!(replaced, token);
+    let kept = TokenManager::get_or_create_webhook_secret(&secret_path, &token).unwrap();
+    assert_eq!(replaced, kept);
+    assert_eq!(
+        TokenManager::get_or_create_token(&token_path).unwrap(),
+        token
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

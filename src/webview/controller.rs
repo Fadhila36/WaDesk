@@ -1,5 +1,7 @@
+use crate::config::AccountsManifest;
 use crate::error::{Result, WaDeskError};
 use crate::webview::bridge::RpcCoordinator;
+use crate::webview::startup::{Stage, StartupFailure};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -83,9 +85,40 @@ pub fn ensure_webview2_installed() -> Result<()> {
         }
     }
 
-    Err(WaDeskError::WebView2(
-        "Microsoft Edge WebView2 Runtime is not installed".to_string(),
-    ))
+    Err(StartupFailure::runtime_missing().into())
+}
+
+fn accounts_file() -> std::path::PathBuf {
+    crate::config::AppPaths::for_profile(crate::config::DEFAULT_PROFILE_ID).accounts_file
+}
+
+/// Ubah daftar akun di bawah kunci; kegagalan dilaporkan ke pengguna dan tidak menyimpan apa pun.
+fn update_accounts<T>(
+    hwnd: HWND,
+    change: impl FnOnce(&mut AccountsManifest) -> T,
+) -> Option<(AccountsManifest, T)> {
+    AccountsManifest::update(&accounts_file(), change)
+        .map_err(|err| crate::gui::window::report_accounts_error(hwnd, &err))
+        .ok()
+}
+
+fn render_accounts(hwnd: HWND, manifest: &AccountsManifest, current_json: &str) {
+    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
+        let script = format!(
+            "window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});",
+            json, current_json
+        );
+        crate::gui::window::eval_script(hwnd, &script);
+    }
+}
+
+fn launch_profile(id: &str) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .arg("--profile")
+            .arg(id)
+            .spawn();
+    }
 }
 
 /// Host controller yang membungkus ICoreWebView2 dan controller
@@ -98,11 +131,19 @@ pub struct WebViewHost {
 
 impl WebViewHost {
     pub fn create(hwnd: HWND, user_data_dir: &Path, profile_id: &str) -> Result<Self> {
+        let controller = Self::create_controller(hwnd, user_data_dir)?;
+        let host = Self::attach(controller, hwnd, profile_id)?;
+
+        // 5. Muat WhatsApp Web
+        host.navigate(crate::config::APP_URL)?;
+
+        Ok(host)
+    }
+
+    /// Hanya environment dan controller; tidak memuat halaman apa pun.
+    pub fn create_controller(hwnd: HWND, user_data_dir: &Path) -> Result<ICoreWebView2Controller> {
         // 1. Verifikasi WebView2 terpasang
         ensure_webview2_installed()?;
-
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
-        let coordinator = RpcCoordinator::new();
 
         // Limit the browser's ordinary disk cache per profile; site storage is separate.
         let env_options: ICoreWebView2EnvironmentOptions =
@@ -110,7 +151,7 @@ impl WebViewHost {
         unsafe {
             env_options
                 .SetAdditionalBrowserArguments(w!("--disk-cache-size=104857600"))
-                .map_err(|e| WaDeskError::WebView2(format!("Cache configuration failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Options, e))?;
         }
 
         let data_dir_str = user_data_dir.to_string_lossy().to_string();
@@ -140,11 +181,11 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Environment creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Environment, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Environment result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Environment, e))?
         };
 
         let controller = {
@@ -164,12 +205,23 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Controller creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Controller, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Controller result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Controller, e))?
         };
+        Ok(controller)
+    }
+
+    /// Pasang event handler dan skrip pada controller; tidak memuat halaman apa pun.
+    pub fn attach(
+        controller: ICoreWebView2Controller,
+        hwnd: HWND,
+        profile_id: &str,
+    ) -> Result<Self> {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let coordinator = RpcCoordinator::new();
 
         unsafe {
             let mut bounds = windows::Win32::Foundation::RECT::default();
@@ -181,7 +233,7 @@ impl WebViewHost {
         let webview = unsafe {
             controller
                 .CoreWebView2()
-                .map_err(|e| WaDeskError::WebView2(format!("Failed to get CoreWebView2: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::WebView, e))?
         };
 
         // 2. Keep WhatsApp popups attached to their opener and WebView2 profile.
@@ -219,7 +271,7 @@ impl WebViewHost {
         unsafe {
             webview
                 .add_NewWindowRequested(&new_window_handler, &mut new_window_token)
-                .map_err(|e| WaDeskError::WebView2(format!("Popup handler failed: {e}")))?;
+                .map_err(|e| StartupFailure::new(Stage::Popup, e))?;
         }
 
         // Leave camera, microphone and notification prompts to WebView2.
@@ -261,13 +313,13 @@ impl WebViewHost {
                                     );
                                 } else {
                                     let paths = crate::config::AppPaths::for_profile(&current_id);
-                                    let manifest = crate::config::AccountsManifest::load_or_default(
-                                        &paths.accounts_file,
-                                    );
-                                    let account = manifest
-                                        .get(&current_id)
-                                        .map(|a| a.name.as_str())
-                                        .unwrap_or("WaDesk");
+                                    let account =
+                                        AccountsManifest::load_or_default(&paths.accounts_file)
+                                            .ok()
+                                            .and_then(|m| {
+                                                m.get(&current_id).map(|a| a.name.clone())
+                                            })
+                                            .unwrap_or_else(|| "WaDesk".to_string());
                                     let notification_title = format!("{} — {}", account, title);
                                     crate::gui::tray::TrayIcon::show_balloon_static(
                                         hwnd,
@@ -282,7 +334,7 @@ impl WebViewHost {
                             }
                             Some("privacy_toggle") => {
                                 if let Some(active) = val["enabled"].as_bool() {
-                                    crate::gui::window::update_preferences(|p| {
+                                    crate::gui::window::change_preferences(hwnd, |p| {
                                         p.privacy_blur = active
                                     });
                                     crate::gui::window::apply_preferences_to_hwnd(hwnd);
@@ -317,47 +369,39 @@ impl WebViewHost {
                                     .unwrap_or("latest");
                                 crate::gui::updater::schedule_install_on_exit(hwnd, version);
                             }
+                            Some("minimize_to_tray") => {
+                                crate::gui::window::minimize_to_tray(hwnd);
+                            }
                             Some("get_accounts") => {
-                                let paths = crate::config::AppPaths::for_profile(
-                                    crate::config::DEFAULT_PROFILE_ID,
-                                );
-                                let manifest = crate::config::AccountsManifest::load_or_default(
-                                    &paths.accounts_file,
-                                );
-                                if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                    let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                    crate::gui::window::eval_script(hwnd, &script);
+                                match AccountsManifest::load_or_default(&accounts_file()) {
+                                    Ok(manifest) => render_accounts(hwnd, &manifest, &current_json),
+                                    Err(err) => {
+                                        crate::gui::window::report_accounts_error(hwnd, &err)
+                                    }
                                 }
                             }
                             Some("add_account") => {
                                 if let Some(name) = val.get("name").and_then(|n| n.as_str()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
+                                    let added = update_accounts(hwnd, |manifest| {
+                                        let id = format!(
+                                            "acct_{}",
+                                            std::time::SystemTime::now()
+                                                .duration_since(std::time::UNIX_EPOCH)
+                                                .unwrap_or_default()
+                                                .as_millis()
                                         );
-                                    let new_id = format!(
-                                        "acct_{}",
-                                        std::time::SystemTime::now()
-                                            .duration_since(std::time::UNIX_EPOCH)
-                                            .unwrap_or_default()
-                                            .as_millis()
-                                    );
-                                    let new_acct = crate::config::Account {
-                                        id: new_id.clone(),
-                                        name: name.to_string(),
-                                        service: "WA".to_string(),
-                                        autostart: true,
-                                    };
-                                    manifest.add_or_update(new_acct);
-                                    let _ = manifest.save(&paths.accounts_file);
-                                    let _ =
-                                        crate::config::AppPaths::for_profile(&new_id).ensure_dirs();
-                                    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                        let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                        crate::gui::window::eval_script(hwnd, &script);
+                                        manifest.add_or_update(crate::config::Account {
+                                            id: id.clone(),
+                                            name: name.to_string(),
+                                            service: "WA".to_string(),
+                                            autostart: true,
+                                        });
+                                        id
+                                    });
+                                    if let Some((manifest, new_id)) = added {
+                                        let _ = crate::config::AppPaths::for_profile(&new_id)
+                                            .ensure_dirs();
+                                        render_accounts(hwnd, &manifest, &current_json);
                                     }
                                 }
                             }
@@ -366,85 +410,46 @@ impl WebViewHost {
                                     val.get("id").and_then(|i| i.as_str()),
                                     val.get("name").and_then(|n| n.as_str()),
                                 ) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    if let Some(acct) =
-                                        manifest.accounts.iter_mut().find(|a| a.id == id)
-                                    {
-                                        acct.name = new_name.to_string();
-                                        let _ = manifest.save(&paths.accounts_file);
-                                    }
-                                    if let Ok(json) = serde_json::to_string(&manifest.accounts) {
-                                        let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                        crate::gui::window::eval_script(hwnd, &script);
+                                    let renamed = update_accounts(hwnd, |manifest| {
+                                        if let Some(acct) =
+                                            manifest.accounts.iter_mut().find(|a| a.id == id)
+                                        {
+                                            acct.name = new_name.to_string();
+                                        }
+                                    });
+                                    if let Some((manifest, ())) = renamed {
+                                        render_accounts(hwnd, &manifest, &current_json);
                                     }
                                 }
                             }
                             Some("remove_account") => {
                                 if let Some(id) = val.get("id").and_then(|i| i.as_str()) {
-                                    if id != crate::config::DEFAULT_PROFILE_ID && id != current_id {
-                                        let paths = crate::config::AppPaths::for_profile(
-                                            crate::config::DEFAULT_PROFILE_ID,
-                                        );
-                                        let mut manifest =
-                                            crate::config::AccountsManifest::load_or_default(
-                                                &paths.accounts_file,
-                                            );
-                                        manifest.remove(id);
-                                        let _ = manifest.save(&paths.accounts_file);
-                                        if let Ok(json) = serde_json::to_string(&manifest.accounts)
-                                        {
-                                            let script = format!("window.wadeskRenderAccounts && window.wadeskRenderAccounts({}, {});", json, current_json);
-                                            crate::gui::window::eval_script(hwnd, &script);
-                                        }
-                                    }
+                                    let current_json = current_json.clone();
+                                    crate::gui::account_removal::start(
+                                        hwnd,
+                                        id.to_owned(),
+                                        current_id.clone(),
+                                        move |hwnd, manifest| {
+                                            render_accounts(hwnd, manifest, &current_json)
+                                        },
+                                    );
                                 }
                             }
                             Some("switch_account") => {
                                 if let Some(id) = val.get("id").and_then(|i| i.as_str()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    manifest.set_last_active(id);
-                                    let _ = manifest.save(&paths.accounts_file);
-
-                                    if let Ok(exe) = std::env::current_exe() {
-                                        let _ = std::process::Command::new(exe)
-                                            .arg("--profile")
-                                            .arg(id)
-                                            .spawn();
-                                    }
+                                    update_accounts(hwnd, |manifest| manifest.set_last_active(id));
+                                    launch_profile(id);
                                 }
                             }
                             Some("switch_account_index") => {
                                 if let Some(idx) = val.get("index").and_then(|i| i.as_u64()) {
-                                    let paths = crate::config::AppPaths::for_profile(
-                                        crate::config::DEFAULT_PROFILE_ID,
-                                    );
-                                    let mut manifest =
-                                        crate::config::AccountsManifest::load_or_default(
-                                            &paths.accounts_file,
-                                        );
-                                    if let Some(acct) = manifest.accounts.get(idx as usize) {
-                                        let acct_id = acct.id.clone();
-                                        manifest.set_last_active(&acct_id);
-                                        let _ = manifest.save(&paths.accounts_file);
-
-                                        if let Ok(exe) = std::env::current_exe() {
-                                            let _ = std::process::Command::new(exe)
-                                                .arg("--profile")
-                                                .arg(&acct_id)
-                                                .spawn();
-                                        }
+                                    let selected = update_accounts(hwnd, |manifest| {
+                                        let id = manifest.accounts.get(idx as usize)?.id.clone();
+                                        manifest.set_last_active(&id);
+                                        Some(id)
+                                    });
+                                    if let Some((_, Some(id))) = selected {
+                                        launch_profile(&id);
                                     }
                                 }
                             }
@@ -497,8 +502,12 @@ impl WebViewHost {
             Ok(())
         }));
         let mut msg_token = windows::Win32::System::WinRT::EventRegistrationToken::default();
+        // Tanpa handler ini preferensi privasi, notifikasi, dan balasan MCP mati tanpa pesan,
+        // jadi kegagalannya menghentikan startup.
         unsafe {
-            let _ = webview.add_WebMessageReceived(&msg_handler, &mut msg_token);
+            webview
+                .add_WebMessageReceived(&msg_handler, &mut msg_token)
+                .map_err(|e| StartupFailure::new(Stage::Messages, e))?;
         }
 
         let host = Self {
@@ -514,9 +523,6 @@ impl WebViewHost {
             host.add_init_script(script)?;
         }
 
-        // 5. Muat WhatsApp Web
-        host.navigate(crate::config::APP_URL)?;
-
         Ok(host)
     }
 
@@ -525,7 +531,7 @@ impl WebViewHost {
         unsafe {
             self.webview
                 .Navigate(PCWSTR(wide.as_ptr()))
-                .map_err(|e| WaDeskError::WebView2(format!("Navigate failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Navigation, e))?;
         }
         Ok(())
     }
@@ -545,7 +551,7 @@ impl WebViewHost {
         unsafe {
             self.webview
                 .AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), None)
-                .map_err(|e| WaDeskError::WebView2(format!("AddScript failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Scripts, e))?;
         }
         Ok(())
     }

@@ -1,13 +1,15 @@
-use windows::core::PCWSTR;
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, SetForegroundWindow, TrackPopupMenu,
-    HICON, HMENU, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    CreatePopupMenu, DestroyMenu, GetCursorPos, InsertMenuW, KillTimer, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TrackPopupMenu, HICON, HMENU, MF_BYPOSITION, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
 };
 
 pub const WM_TRAYICON: u32 = 0x8000 + 1; // WM_APP + 1
@@ -18,6 +20,39 @@ pub const CMD_PRIVACY_TOGGLE: u32 = 2002;
 pub const CMD_AUTOSTART_TOGGLE: u32 = 2003;
 pub const CMD_CHECK_UPDATES: u32 = 2004;
 pub const CMD_EXIT: u32 = 2005;
+
+/// Timer jendela untuk mencoba lagi memasang ikon tray.
+pub const TRAY_RETRY_TIMER: usize = 502;
+const TRAY_RETRY_MS: u32 = 3000;
+
+thread_local! {
+    /// Data ikon untuk window procedure, yang berjalan di thread yang membuat ikon.
+    static ICON: RefCell<Option<NOTIFYICONDATAW>> = const { RefCell::new(None) };
+}
+
+/// Disiarkan Explorer setiap kali taskbar dibuat, juga setelah Explorer dimulai ulang.
+pub fn taskbar_created_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+/// Memasang ikon jika belum ada. Saat login taskbar mungkin belum siap, jadi kegagalan
+/// dicoba lagi lewat timer sampai berhasil.
+pub fn ensure_icon(hwnd: HWND) {
+    let Some(nid) = ICON.with(|icon| *icon.borrow()) else {
+        return;
+    };
+    unsafe {
+        // Adding fails if the icon exists, also when an earlier add only timed out.
+        let present = Shell_NotifyIconW(NIM_ADD, &nid).as_bool()
+            || Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+        if present {
+            let _ = KillTimer(hwnd, TRAY_RETRY_TIMER);
+        } else {
+            SetTimer(hwnd, TRAY_RETRY_TIMER, TRAY_RETRY_MS, None);
+        }
+    }
+}
 
 pub struct TrayIcon {
     hwnd: HWND,
@@ -57,9 +92,8 @@ impl TrayIcon {
         let copy_len = tip.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-        }
+        ICON.with(|slot| *slot.borrow_mut() = Some(nid));
+        ensure_icon(hwnd);
 
         Self { hwnd, nid }
     }
@@ -67,6 +101,7 @@ impl TrayIcon {
     pub fn set_icon(&mut self, icon: HICON) {
         self.nid.uFlags |= NIF_ICON;
         self.nid.hIcon = icon;
+        ICON.with(|slot| *slot.borrow_mut() = Some(self.nid));
         unsafe {
             let _ = Shell_NotifyIconW(NIM_MODIFY, &self.nid);
         }
@@ -201,7 +236,9 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
+        ICON.with(|slot| *slot.borrow_mut() = None);
         unsafe {
+            let _ = KillTimer(self.hwnd, TRAY_RETRY_TIMER);
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
         }
     }

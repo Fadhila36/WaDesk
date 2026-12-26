@@ -81,6 +81,22 @@ impl TokenManager {
     /// Membaca token yang tersimpan di path, atau menghasilkan token baru dan menyimpannya.
     /// Menggunakan enkripsi Windows DPAPI untuk keamanan penyimpanan token.
     pub fn get_or_create_token(path: &Path) -> Result<String> {
+        Self::read_or_create(path, Self::generate_token)
+    }
+
+    /// Secret webhook per profil, disimpan dengan proteksi yang sama seperti token.
+    /// Dikirim ke URL pihak ketiga, jadi tidak boleh sama dengan token MCP.
+    pub fn get_or_create_webhook_secret(path: &Path, mcp_token: &str) -> Result<String> {
+        let secret = Self::read_or_create(path, Self::generate_secret)?;
+        if secret != mcp_token {
+            return Ok(secret);
+        }
+        let secret = Self::generate_secret();
+        Self::store(path, &secret)?;
+        Ok(secret)
+    }
+
+    fn read_or_create(path: &Path, generate: fn() -> String) -> Result<String> {
         if let Ok(bytes) = std::fs::read(path) {
             #[cfg(windows)]
             {
@@ -103,20 +119,25 @@ impl TokenManager {
             }
         }
 
+        let value = generate();
+        Self::store(path, &value)?;
+        Ok(value)
+    }
+
+    fn store(path: &Path, value: &str) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        let new_token = Self::generate_token();
         #[cfg(windows)]
         {
-            if let Ok(encrypted) = Self::dpapi_encrypt(new_token.as_bytes()) {
+            if let Ok(encrypted) = Self::dpapi_encrypt(value.as_bytes()) {
                 std::fs::write(path, encrypted)?;
-                return Ok(new_token);
+                return Ok(());
             }
         }
 
-        std::fs::write(path, &new_token)?;
+        std::fs::write(path, value)?;
 
         #[cfg(unix)]
         {
@@ -128,7 +149,7 @@ impl TokenManager {
             }
         }
 
-        Ok(new_token)
+        Ok(())
     }
 
     /// Constant-time verification untuk mencegah timing attacks pada validasi Bearer token.

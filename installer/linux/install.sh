@@ -6,9 +6,13 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+cd "$(dirname "$0")"
+
 echo "Installing WaDesk..."
 install -Dm755 wadesk /usr/local/bin/wadesk
 install -Dm644 wadesk.desktop /usr/share/applications/wadesk.desktop
+# The shared desktop entry has the .deb path; this script installs to /usr/local.
+sed -i 's|^Exec=.*|Exec=/usr/local/bin/wadesk|' /usr/share/applications/wadesk.desktop
 if [ -f wadesk.svg ]; then
   install -Dm644 wadesk.svg /usr/share/icons/hicolor/scalable/apps/wadesk.svg
 fi
