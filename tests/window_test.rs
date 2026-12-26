@@ -18,7 +18,7 @@ use wadesk::win32::instance::{
     instance_windows, launch, show_message, InstanceWindow, Launch, SingleInstanceGuard,
 };
 use wadesk::win32::shutdown::{
-    close_all_instances, on_update_notice, request_update_notice, Blocked,
+    close_all_instances, on_update_notice, request_update_notice, update_in_progress, Blocked,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -250,9 +250,10 @@ fn a_launch_gives_up_on_a_window_that_never_answers() {
     let _ = silent.kill();
     let _ = silent.wait();
     assert!(matches!(launched, Launch::NotShown));
-    // No upper limit in seconds: on a busy computer even a short sleep can take much longer.
     assert!(still_silent, "it waited for the window: {waited:?}");
     assert!(waited >= Duration::from_secs(4), "{waited:?}");
+    // Generous, because even a short sleep can take much longer on a busy computer.
+    assert!(waited < Duration::from_secs(25), "{waited:?}");
 }
 
 #[test]
@@ -338,7 +339,12 @@ fn a_second_launch_does_not_keep_a_stopped_account_running() {
         },
         Duration::from_secs(20),
     );
-    assert!(message_is_open);
+    assert!(
+        message_is_open,
+        "no message; exit status: {:?}, update lock exists: {}",
+        second.0.try_wait(),
+        update_in_progress()
+    );
     drop(running);
     assert!(
         SingleInstanceGuard::acquire(&id).unwrap().is_primary(),
