@@ -128,7 +128,11 @@ pub fn update_preferences<F: Fn(&mut UserPreferences)>(change: F) -> Result<()> 
     change(&mut live.prefs);
     let mut unsaved = live.unsaved_hide;
     let value = live.prefs.hide_notification_content;
-    if value != before.hide_notification_content {
+    // Pilihan juga diingat jika nilainya sudah sama: akun lain dapat mengubah file sesudahnya.
+    let mut opposite = before.clone();
+    opposite.hide_notification_content = !value;
+    change(&mut opposite);
+    if opposite.hide_notification_content == value {
         live.unsaved_hide = Some(UnsavedHide { value, file });
     }
     let saved = UserPreferences::update(&path, &before, |prefs| {

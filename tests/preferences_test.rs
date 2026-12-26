@@ -118,6 +118,17 @@ fn account_process() {
             other_account_saves(dir, |p| p.hide_notification_content = false);
             assert!(!hidden());
         }
+        "unsaved_same_hide" => {
+            let hidden = || get_preferences().hide_notification_content;
+            // Another account hides first, so this choice matches the file already.
+            other_account_saves(dir, |p| p.hide_notification_content = true);
+            fail_to_save(dir, |p| p.hide_notification_content = true);
+            other_account_saves(dir, |p| p.hide_notification_content = false);
+            assert!(hidden(), "the choice was lost");
+            save(|p| p.mute_on_minimize = false);
+            let saved = UserPreferences::read(&dir.join("prefs.json"));
+            assert!(saved.unwrap().unwrap().hide_notification_content);
+        }
         "unsaved_show" => {
             let hidden = || get_preferences().hide_notification_content;
             other_account_saves(dir, |p| p.hide_notification_content = true);
@@ -162,7 +173,7 @@ fn a_running_account_sees_and_keeps_hidden_notifications() {
 
 #[test]
 fn hidden_notifications_stay_as_chosen_when_saving_fails() {
-    for role in ["unsaved_hide", "unsaved_show"] {
+    for role in ["unsaved_hide", "unsaved_same_hide", "unsaved_show"] {
         let dir = TempDir::new();
         assert!(dir.account(role).wait().unwrap().success(), "{role}");
     }
