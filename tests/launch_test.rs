@@ -181,3 +181,72 @@ fn an_account_deleted_during_a_launch_stays_deleted() {
     assert!(opened(setup.start(&["--minimized"])));
     assert!(setup.listed());
 }
+
+/// Runs the real updater with a stand-in for the installed program and no installer at all.
+#[test]
+#[ignore = "takes about 40 seconds"]
+fn a_blocked_update_replaces_the_notice_and_installs_nothing() {
+    if !alone_on_separate_desktop("a_blocked_update_replaces_the_notice_and_installs_nothing") {
+        return;
+    }
+    let setup = Setup::new();
+    let exe = setup.root.join("installed.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_wadesk"), &exe).unwrap();
+    let start = |args: &[&std::ffi::OsStr]| {
+        Command::new(&exe)
+            .args(args)
+            .env("APPDATA", &setup.root)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // The account seems to run elsewhere, so these only show a message. They keep the program
+    // in use without a window that the updater could close.
+    let _running = SingleInstanceGuard::acquire(&setup.id).unwrap();
+    let open = ["--profile".as_ref(), setup.id.as_ref()];
+    let mut blocker = start(&open);
+    wait_until("the program is not waiting", || {
+        dialogs().iter().any(|d| d.process_id == blocker.id())
+    });
+    let state = setup.root.join("update-result.json");
+    let mut updater = Command::new(env!("CARGO_BIN_EXE_wadesk"))
+        .args(["--apply-update", "0"])
+        .arg(setup.root.join("no installer.exe"))
+        .arg(&exe)
+        .arg(setup.root.join("install.log"))
+        .arg(&state)
+        .args(["9.9.9", &setup.id])
+        .env("APPDATA", &setup.root)
+        .spawn()
+        .unwrap();
+    wait_until("the updater did not start", update_in_progress);
+    assert!(start(&open).wait().unwrap().success());
+    let id = updater.id();
+    let messages = || -> Vec<String> {
+        let ours = dialogs().into_iter().filter(|d| d.process_id == id);
+        ours.map(|d| d.text).collect()
+    };
+    wait_until("no notice", || {
+        messages().iter().any(|m| m.contains("sedang dipasang"))
+    });
+    let started = Instant::now();
+    while !messages().iter().any(|m| m.contains("belum dipasang")) {
+        assert!(started.elapsed().as_secs() < 45, "no message");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(messages().len(), 1, "{:?}", messages());
+    let result: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(result["status"], "blocked");
+    assert!(blocker.try_wait().unwrap().is_none(), "it was terminated");
+    // Close every message, also that of the program the updater started again.
+    wait_until("a program did not exit", || {
+        for dialog in dialogs() {
+            unsafe {
+                let _ = PostMessageW(dialog.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+        updater.try_wait().unwrap().is_some() && std::fs::remove_file(&exe).is_ok()
+    });
+    assert!(blocker.wait().unwrap().success());
+}

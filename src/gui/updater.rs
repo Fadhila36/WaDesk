@@ -560,14 +560,14 @@ pub fn run_update_worker() -> anyhow::Result<bool> {
     let Some(job) = UpdateJob::from_args(&args)? else {
         return Ok(false);
     };
-    if let Err(err) = crate::win32::shutdown::on_update_notice(|| {
+    let notice = crate::win32::shutdown::on_update_notice(|| {
         worker_message(
             "Pembaruan WaDesk sedang dipasang, jadi akun belum dapat dibuka.\n\nAkun yang memulai pembaruan akan terbuka kembali setelah selesai. Buka akun lain sesudah itu.",
             MB_ICONINFORMATION,
         )
-    }) {
-        eprintln!("Update notice: {err}");
-    }
+    })
+    .map_err(|err| eprintln!("Update notice: {err}"))
+    .ok();
     let lock = crate::win32::shutdown::acquire_update_lock()?;
     if !lock.is_primary() {
         // Another account is already installing an update.
@@ -609,6 +609,10 @@ pub fn run_update_worker() -> anyhow::Result<bool> {
         },
     )?;
     if let Some(blocked) = blocked {
+        // The update is no longer being installed.
+        if let Some(notice) = notice {
+            notice.stop();
+        }
         worker_message(&blocked_message(&blocked), MB_ICONWARNING);
     }
     Ok(true)

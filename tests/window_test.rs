@@ -17,7 +17,9 @@ use wadesk::gui::window::{minimize_to_tray, AppWindow, WindowConfig};
 use wadesk::win32::instance::{
     instance_windows, launch, show_message, InstanceWindow, Launch, SingleInstanceGuard,
 };
-use wadesk::win32::shutdown::{close_all_instances, Blocked};
+use wadesk::win32::shutdown::{
+    close_all_instances, on_update_notice, request_update_notice, Blocked,
+};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -248,6 +250,24 @@ fn a_launch_gives_up_on_a_window_that_never_answers() {
         waited >= Duration::from_secs(4) && waited < Duration::from_secs(10),
         "{waited:?}"
     );
+}
+
+#[test]
+fn a_stopped_update_notice_closes_and_stays_closed() {
+    if !alone_on_separate_desktop("a_stopped_update_notice_closes_and_stays_closed") {
+        return;
+    }
+    let opened = || !dialogs().is_empty();
+    let notice = on_update_notice(|| unsafe {
+        MessageBoxW(None, w!("Sedang dipasang"), w!("WaDesk"), MB_OK);
+    })
+    .unwrap();
+    request_update_notice();
+    assert!(pump(opened, Duration::from_secs(10)), "no message");
+    notice.stop();
+    assert!(!opened(), "the message stayed open");
+    request_update_notice();
+    assert!(!pump(opened, Duration::from_millis(500)), "it opened again");
 }
 
 #[test]
