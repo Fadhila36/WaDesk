@@ -60,6 +60,23 @@ fn save(change: impl Fn(&mut UserPreferences)) {
     }
 }
 
+/// Fails to save, because another process holds the lock past the time limit.
+fn fail_to_save(dir: &Path, change: impl Fn(&mut UserPreferences)) {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("prefs.json.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    assert!(update_preferences(change).is_err());
+}
+
+/// What another account writes.
+fn other_account_saves(dir: &Path, change: impl FnOnce(&mut UserPreferences)) {
+    UserPreferences::update(&dir.join("prefs.json"), &UserPreferences::default(), change).unwrap();
+}
+
 /// Not a real test on its own: the tests below run it in separate processes.
 #[test]
 fn account_process() {
@@ -79,6 +96,43 @@ fn account_process() {
             save(|p| p.hide_notification_content = true);
         }
         "damaged" => assert!(get_preferences().hide_notification_content),
+        "unsaved_hide" => {
+            let hidden = || get_preferences().hide_notification_content;
+            other_account_saves(dir, |p| p.media_blur = true);
+            assert!(!hidden());
+            fail_to_save(dir, |p| p.hide_notification_content = true);
+            assert!(hidden() && hidden(), "the change was lost");
+            // Another account cannot show the content again while the change is unsaved.
+            other_account_saves(dir, |p| p.hide_notification_content = true);
+            other_account_saves(dir, |p| p.hide_notification_content = false);
+            assert!(hidden());
+            // Neither can another failure.
+            fail_to_save(dir, |p| p.privacy_blur = true);
+            assert!(hidden());
+            // The next successful save, of any setting, includes it.
+            save(|p| p.mute_on_minimize = false);
+            assert!(hidden());
+            let saved = UserPreferences::read(&dir.join("prefs.json"));
+            assert!(saved.unwrap().unwrap().hide_notification_content);
+            // From then on the file decides again.
+            other_account_saves(dir, |p| p.hide_notification_content = false);
+            assert!(!hidden());
+        }
+        "unsaved_show" => {
+            let hidden = || get_preferences().hide_notification_content;
+            other_account_saves(dir, |p| p.hide_notification_content = true);
+            assert!(hidden());
+            fail_to_save(dir, |p| p.hide_notification_content = false);
+            assert!(!hidden() && !hidden(), "the change was lost");
+            other_account_saves(dir, |p| p.media_blur = true);
+            assert!(!hidden());
+            // Another account changes the setting: hiding wins, also after a later save.
+            other_account_saves(dir, |p| p.hide_notification_content = false);
+            assert!(!hidden());
+            other_account_saves(dir, |p| p.hide_notification_content = true);
+            save(|p| p.mute_on_minimize = false);
+            assert!(hidden());
+        }
         // Each writer owns one field and leaves it set.
         role => {
             for i in 0..20 {
@@ -104,6 +158,14 @@ fn a_running_account_sees_and_keeps_hidden_notifications() {
     assert!(running.wait().unwrap().success());
     assert_eq!(dir.json()["hide_notification_content"], true);
     assert_eq!(dir.json()["mute_on_minimize"], false);
+}
+
+#[test]
+fn hidden_notifications_stay_as_chosen_when_saving_fails() {
+    for role in ["unsaved_hide", "unsaved_show"] {
+        let dir = TempDir::new();
+        assert!(dir.account(role).wait().unwrap().success(), "{role}");
+    }
 }
 
 #[test]

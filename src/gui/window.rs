@@ -35,7 +35,44 @@ pub fn init_cache_dir(path: &std::path::Path) {
     *CACHE_DIR.lock().unwrap() = Some(path.to_path_buf());
 }
 
-static PREFS: std::sync::Mutex<Option<UserPreferences>> = std::sync::Mutex::new(None);
+struct LivePreferences {
+    prefs: UserPreferences,
+    unsaved_hide: Option<UnsavedHide>,
+}
+
+/// `hide_notification_content` yang sudah diterapkan tetapi gagal disimpan.
+#[derive(Clone, Copy)]
+struct UnsavedHide {
+    value: bool,
+    /// Isi file saat diubah; `None` jika tidak ada atau tidak dapat dibaca.
+    file: Option<bool>,
+}
+
+/// Nilai yang berlaku jika file berisi `saved`. Menyembunyikan selalu menang. Menampilkan
+/// hanya berlaku selama isi file belum berubah: jika akun lain mengubahnya, isi file dipakai.
+fn effective_hide(unsaved: &mut Option<UnsavedHide>, saved: bool) -> bool {
+    match unsaved {
+        Some(unsaved) if unsaved.value || unsaved.file == Some(saved) => unsaved.value,
+        _ => {
+            *unsaved = None;
+            saved
+        }
+    }
+}
+
+impl LivePreferences {
+    /// Mengambil `hide_notification_content` dari file dan menghasilkan isi file itu.
+    fn sync(&mut self, path: &std::path::Path) -> Option<bool> {
+        let saved = UserPreferences::read(path)
+            .ok()
+            .flatten()?
+            .hide_notification_content;
+        self.prefs.hide_notification_content = effective_hide(&mut self.unsaved_hide, saved);
+        Some(saved)
+    }
+}
+
+static PREFS: std::sync::Mutex<Option<LivePreferences>> = std::sync::Mutex::new(None);
 static PREFS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Memuat preferensi. Jika file rusak atau tidak dapat dibaca, pengaturan privasi
@@ -46,38 +83,60 @@ pub fn init_preferences(path: &std::path::Path) -> Result<()> {
         Ok(prefs) => (prefs.unwrap_or_default(), Ok(())),
         Err(err) => (UserPreferences::protective(), Err(err)),
     };
-    *PREFS.lock().unwrap() = Some(prefs);
+    *PREFS.lock().unwrap() = Some(LivePreferences {
+        prefs,
+        unsaved_hide: None,
+    });
     result
 }
 
 /// Preferensi jendela ini. `hide_notification_content` selalu diambil dari file, karena
-/// akun lain dapat mengubahnya selagi proses ini berjalan. Jika file tidak dapat dibaca,
-/// nilai terakhir yang diketahui tetap berlaku.
+/// akun lain dapat mengubahnya selagi proses ini berjalan, kecuali perubahan di jendela ini
+/// belum tersimpan (lihat `effective_hide`). Jika file tidak dapat dibaca, nilai terakhir
+/// yang diketahui tetap berlaku.
 pub fn get_preferences() -> UserPreferences {
     let path = PREFS_PATH.lock().unwrap().clone();
-    let saved = path.and_then(|path| UserPreferences::read(&path).ok().flatten());
-    let mut prefs = PREFS.lock().unwrap();
-    if let (Some(prefs), Some(saved)) = (prefs.as_mut(), saved) {
-        prefs.hide_notification_content = saved.hide_notification_content;
+    let mut guard = PREFS.lock().unwrap();
+    let Some(live) = guard.as_mut() else {
+        return UserPreferences::default();
+    };
+    if let Some(path) = path {
+        live.sync(&path);
     }
-    prefs.clone().unwrap_or_default()
+    live.prefs.clone()
 }
 
 /// Menerapkan `change` pada jendela ini dan pada isi file terbaru, sehingga perubahan
 /// dari akun lain tidak tertimpa. Berikan nilai tetap, bukan `!nilai`: isi file dapat
 /// berbeda dari yang dilihat pengguna. Jika gagal disimpan, perubahan tetap berlaku
-/// sampai WaDesk ditutup.
+/// sampai WaDesk ditutup, dan `hide_notification_content` ikut disimpan pada perubahan
+/// berikutnya yang berhasil.
 pub fn update_preferences<F: Fn(&mut UserPreferences)>(change: F) -> Result<()> {
+    let path = PREFS_PATH.lock().unwrap().clone();
     let mut guard = PREFS.lock().unwrap();
-    let Some(prefs) = guard.as_mut() else {
+    let Some(live) = guard.as_mut() else {
         return Ok(());
     };
-    let fallback = prefs.clone();
-    change(prefs);
-    match PREFS_PATH.lock().unwrap().as_ref() {
-        Some(path) => UserPreferences::update(path, &fallback, change).map(|_| ()),
-        None => Ok(()),
+    let Some(path) = path else {
+        change(&mut live.prefs);
+        return Ok(());
+    };
+    let file = live.sync(&path);
+    let before = live.prefs.clone();
+    change(&mut live.prefs);
+    let mut unsaved = live.unsaved_hide;
+    let value = live.prefs.hide_notification_content;
+    if value != before.hide_notification_content {
+        live.unsaved_hide = Some(UnsavedHide { value, file });
     }
+    let saved = UserPreferences::update(&path, &before, |prefs| {
+        prefs.hide_notification_content =
+            effective_hide(&mut unsaved, prefs.hide_notification_content);
+        change(prefs);
+    })?;
+    live.unsaved_hide = None;
+    live.prefs.hide_notification_content = saved.hide_notification_content;
+    Ok(())
 }
 
 /// Seperti `update_preferences`, dan memberi tahu pengguna jika gagal disimpan.
