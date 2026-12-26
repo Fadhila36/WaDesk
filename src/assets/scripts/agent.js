@@ -347,7 +347,12 @@
             };
         },
 
-        list_chats: function() {
+        list_chats: function(args) {
+            // Only the webhook watcher asks for this. Search results are not the chat list.
+            if (args && args.report_search === true) {
+                var search = searchBox();
+                if (search && !isEmpty(search)) return { searching: true };
+            }
             var rows = chatRows();
             var result = [];
 

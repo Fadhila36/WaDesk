@@ -212,6 +212,19 @@ window.addEventListener('load', async () => {
     setChats(['Rina Kantor', 'Rina', 'Rina']);
     check((await call('list_chats')).length === 3, 'fallback list selector');
     plainRows = false;
+    setChats(['Rina', 'Sari']);
+    const watch = {report_search: true};
+    check((await call('list_chats', watch)).length === 2, 'webhook poll reads the chat list');
+    for (const text of ['Rina', '<img src="data:,x">']) {
+        search.innerHTML = text;
+        check((await call('list_chats', watch)).searching === true, 'webhook poll reports a search: ' + (text === 'Rina' ? 'text' : 'emoji image'));
+        const listed = await call('list_chats');
+        check(listed.length === 2 && Object.keys(listed[0]).join() === 'name,preview,unread,active', 'public list_chats keeps its shape during a search');
+    }
+    searchHost.remove();
+    check((await call('list_chats', watch)).length === 2, 'webhook poll works without a search box');
+    pane.before(searchHost);
+    search.textContent = '';
     title.title = title.textContent = 'Rina';
     const input = document.querySelector('footer div');
     input.textContent = 'draft';

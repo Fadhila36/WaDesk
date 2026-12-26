@@ -83,24 +83,38 @@ File content structure:
 
 #### Claude Desktop (`claude_desktop_config.json`)
 
-Add the following entry to `%APPDATA%\Claude\claude_desktop_config.json`:
+Claude Desktop starts the servers in this file as local commands, so it needs a bridge to reach WaDesk over HTTP. Its custom connectors cannot be used instead: they [connect from Anthropic's cloud](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp), which cannot reach `127.0.0.1`.
 
-```json
-{
-  "mcpServers": {
-    "wadesk": {
-      "command": "curl",
-      "args": [
-        "-s",
-        "-X", "POST",
-        "http://127.0.0.1:5987/mcp",
-        "-H", "Content-Type: application/json",
-        "-H", "Authorization: Bearer <TOKEN_FROM_MCP_JSON>"
-      ]
-    }
-  }
-}
-```
+This setup uses [`mcp-remote`](https://github.com/punkpeye/mcp-remote), a third-party package that is not part of WaDesk and will handle your token. It requires [Node.js](https://nodejs.org/) 18 or newer; `npx` downloads the package on first use.
+
+1. Start WaDesk, then open `%APPDATA%\WaDesk\mcp.json` and note `url` and `token`. The port differs from 5987 if that one was in use.
+2. Add this entry to `%APPDATA%\Claude\claude_desktop_config.json`, with your own values:
+
+   ```json
+   {
+     "mcpServers": {
+       "wadesk": {
+         "command": "npx",
+         "args": [
+           "-y",
+           "mcp-remote@0.19.1",
+           "http://127.0.0.1:5987/mcp",
+           "--transport", "http-only",
+           "--no-oauth",
+           "--header", "Authorization:${AUTH_HEADER}"
+         ],
+         "env": {
+           "AUTH_HEADER": "Bearer <TOKEN_FROM_MCP_JSON>"
+         }
+       }
+     }
+   }
+   ```
+
+   Keep `Authorization:${AUTH_HEADER}` exactly as written, without a space. Claude Desktop on Windows does not handle spaces in `args` correctly.
+3. Quit Claude Desktop completely and start it again.
+
+The configuration file now contains your API token, so do not share it.
 
 #### Antigravity, Cursor, and Other MCP Clients
 
@@ -169,6 +183,30 @@ WaDesk posts a `message.incoming` event to each URL in `%APPDATA%\WaDesk\webhook
 Each request carries `X-Wadesk-Profile` and `X-Wadesk-Secret`. Compare the latter with `webhook_secret` from the profile's `mcp.json` (`mcp-<id>.json` for additional profiles). Every profile has its own persistent secret, which is separate from the API token.
 
 Redirects are not followed, so configure the final URL.
+
+`time` is when WaDesk detected the message, in UTC, such as `2026-12-26T05:17:58Z`.
+
+Answer with a 2xx status within 5 seconds. After a timeout, a connection failure, or a 408, 425, 429, or 5xx status, WaDesk retries up to four times over about 80 seconds. Other statuses are not retried. Each URL has its own queue of up to 100 events, which is lost when WaDesk exits. A retry sends an identical body, so a receiver can ignore a body it has already processed.
+
+#### What webhooks can miss or repeat
+
+WaDesk checks the chat list about every 4 seconds and compares unread badges and preview text. It sees only the rows WhatsApp has loaded around the visible part of the list, so treat events as best effort. One event can stand for several messages; `text` is the latest preview and `unread` is the count.
+
+It can miss:
+- a message that never shows a badge when WaDesk checks, for example because you read it at once
+- a message with the same text and unread count as one already seen, if WaDesk never saw the chat without a badge in between; this includes a chat that was out of view while you read it on your phone
+- a message that replaces another at the same unread count within one check, for example when the sender answers your reply within a few seconds
+- messages that arrive while the list first loads after WaDesk starts
+- some messages from chats that share a name
+
+It can report without a new message:
+- an old unread chat, once, when scrolling or a filter such as **Unread** first brings it into the list
+- a chat that comes back into view with a changed preview, such as "typing…" or an edited message
+- chats that share a name but have not been in the list together, each time you scroll from a read one to an unread one
+
+**Search:** detection pauses while the WhatsApp search box contains text, and resumes within about 8 seconds after you clear it. Chats that are still unread are then reported once each, with their latest text; messages read in the meantime are not reported. There is no time limit, so text left in the box stops events until it is cleared. If WaDesk cannot find the search box, for example after a WhatsApp update, detection continues during a search, and search results can cause false or missed events.
+
+Deleting `webhooks.json` stops delivery within about 8 seconds, or a little longer while WhatsApp is slow to respond.
 
 Earlier versions sent the API token as `X-Wadesk-Secret`. Update receivers that checked for it.
 
