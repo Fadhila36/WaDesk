@@ -21,7 +21,7 @@ def run():
             [
                 chrome, "--headless", "--disable-gpu", "--disable-background-networking",
                 "--no-first-run", f"--user-data-dir={folder}", "--window-size=390,540",
-                "--virtual-time-budget=120000", "--dump-dom", page,
+                "--virtual-time-budget=240000", "--dump-dom", page,
             ],
             capture_output=True, timeout=150, encoding="utf-8", errors="replace",
         )

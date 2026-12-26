@@ -424,7 +424,8 @@
             var before = listState();
             var scroller = before.scroller;
             var top = scroller ? scroller.scrollTop : 0;
-            var typed = '';
+            var typed = '', settled = false;
+            var earlierSearch = lastSearch;
 
             function owned() {
                 var box = searchBox();
@@ -444,6 +445,7 @@
                 if (!accepted || !owned()) return { opened: false, error: 'cannot search chats' };
                 var error = await searchSettled(before, target, owned);
                 if (error) return { opened: false, error: error };
+                settled = true;
                 var match = await findUniqueRow(target, owned, Math.min(start + 9000, deadline));
                 if (match.error) return { opened: false, error: match.error };
 
@@ -467,12 +469,22 @@
             } catch (e) {
                 result = { opened: false, error: e.message };
             }
-            var filtered = JSON.stringify(listState().titles);
+            var results = listState();
+            var filtered = JSON.stringify(results.titles);
+            // Only results that were seen on screen can be seen to go away.
+            var applied = settled && owned() && isFiltered(before, results, target);
             searchHasText();
             if (!await clearOwned(searchBox, owned)) {
                 result.warning = 'chat search text could not be cleared';
             } else if (filtered !== JSON.stringify(before.titles)) {
-                await waitFor(function() { return JSON.stringify(listState().titles) !== filtered; }, 1000);
+                var ownSearch = lastSearch;
+                var restored = await waitFor(function() {
+                    var now = listState();
+                    return JSON.stringify(now.titles) !== filtered && !(applied && isFiltered(before, now, target));
+                }, 1000);
+                // Our results are gone, so the webhook watcher need not wait for them. A search
+                // the user made before or since still counts.
+                if (applied && restored && lastSearch === ownSearch) lastSearch = earlierSearch;
             }
             if (scroller) {
                 scroller.scrollTop = top;

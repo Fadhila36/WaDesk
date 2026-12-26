@@ -70,7 +70,7 @@ window.addEventListener('load', async () => {
     const spacer = document.createElement('div');
     pane.append(spacer);
     pane.addEventListener('scroll', () => frozen || draw());
-    search.addEventListener('input', () => searchResponds && setTimeout(filter, 100));
+    search.addEventListener('input', () => setTimeout(() => searchResponds && filter(), 100));
     function setChats(names) {
         chats = names.map((name, index) => ({name, index}));
         clicked = null;
@@ -218,9 +218,71 @@ window.addEventListener('load', async () => {
     const isRecent = reply => reply.searching === true && reply.box_has_text === false;
     await wait(3100);
     check((await call('list_chats', watch)).length === 2, 'webhook poll reads the chat list');
-    check((await call('open_chat', {name:'Sari'})).opened && isRecent(await call('list_chats', watch)), 'webhook poll skips results left by our own search');
+    // The next poll often runs right after a lookup, so sends in a row must not stop detection.
+    for (const name of ['Sari', 'Rina', 'Nobody', 'Sari', 'Rina']) {
+        result = await call('open_chat', {name});
+        check(result.opened === (name !== 'Nobody') && (await call('list_chats', watch)).length === 2, 'webhook poll reads the list right after our own search for ' + name);
+        await wait(1000);
+    }
+    // Runs once our own text has been cleared again.
+    const whenCleared = action => {
+        const onInput = () => {
+            if (search.textContent) return;
+            search.removeEventListener('input', onInput);
+            action();
+        };
+        search.addEventListener('input', onInput);
+    };
+    const type = text => {
+        search.textContent = text;
+        search.dispatchEvent(new Event('input', {bubbles: true}));
+    };
+    // Each case leaves results on screen, or cannot tell that they are gone.
+    const pauses = async (names, name, reason, during = () => {}) => {
+        setChats(names);
+        await wait(3100);
+        during();
+        await call('open_chat', {name});
+        check(isRecent(await call('list_chats', watch)), 'webhook poll skips results left by our own search: ' + reason);
+        searchResponds = true;
+        filter();
+        await wait(3100);
+        check(Array.isArray(await call('list_chats', watch)), 'webhook poll resumes after our own search: ' + reason);
+    };
+    await pauses(['Rina', 'Sari'], 'Sari', 'still on screen', () => whenCleared(() => { searchResponds = false; }));
+    await pauses(['Rina Kantor', 'Rina', ...filler(30)], 'Rina', 'redrawn', () => whenCleared(() => {
+        searchResponds = false;
+        shown.reverse();
+        draw();
+    }));
+    await pauses(['Rina Kantor', 'Rina'], 'Rina', 'same as the list');
+    let changes;
+    await pauses(['Rina', 'Sari'], 'Sari', 'never settled', () => {
+        changes = setInterval(() => { chats.length === 2 ? chats.push({name: 'Sari 2'}) : chats.pop(); filter(); }, 300);
+        whenCleared(() => { clearInterval(changes); chats.length = 2; });
+    });
+    await pauses(['Rina', 'Sari'], 'Sari', 'cleared by the user', () => setTimeout(() => type(''), 500));
+    await pauses(['Rina', 'Sari'], 'Sari', 'user searches before the list is back', () => whenCleared(() => {
+        searchResponds = false;
+        setTimeout(() => type('Rina'), 200);
+        setTimeout(() => { type(''); filter(); }, 400);
+    }));
+    setChats(['Rina', 'Sari']);
     await wait(3100);
-    check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after our own search');
+    type('Rina');
+    await wait(100);
+    type('');
+    filter();
+    check((await call('open_chat', {name:'Sari'})).opened && isRecent(await call('list_chats', watch)), 'our own search keeps the pause of a user search before it');
+    await wait(3100);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after both searches');
+    setTimeout(() => { search.textContent += ' x'; }, 500);
+    result = await call('open_chat', {name:'Sari'});
+    const during = await call('list_chats', watch);
+    check(!!result.warning && during.searching === true && during.box_has_text === true, 'webhook poll reports text the user typed during our own search');
+    search.textContent = '';
+    filter();
+    await wait(3100);
     for (const [type, held] of [['input', 100], ['keyup', 3500]]) {
         search.textContent = 'Rina';
         search.dispatchEvent(new Event(type, {bubbles: true}));
