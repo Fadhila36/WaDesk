@@ -155,14 +155,15 @@
         return !boxText(el) && !el.querySelector('img');
     }
 
-    // Results can stay on screen for a moment after the search box is cleared.
+    // Results can stay on screen for a moment after the search box is cleared. Measured with
+    // performance.now(), which does not jump when the computer's clock is changed.
     var RESULTS_LINGER = 3000;
     var lastSearch = -Infinity, watchingSearch = false;
 
     function searchHasText() {
         var box = searchBox();
         if (!box || isEmpty(box)) return false;
-        lastSearch = Date.now();
+        lastSearch = performance.now();
         return true;
     }
 
@@ -377,7 +378,7 @@
             // Only the webhook watcher asks for this. Search results are not the chat list.
             if (args && args.report_search === true) {
                 var hasText = searchHasText();
-                if (hasText || Date.now() - lastSearch < RESULTS_LINGER) return { searching: true, box_has_text: hasText };
+                if (hasText || performance.now() - lastSearch < RESULTS_LINGER) return { searching: true, box_has_text: hasText };
             }
             // Contact and member panels may use the same rows, so the watcher reads only the list.
             var rows = chatRows(args && args.report_search === true ? q('#pane-side') : null);
