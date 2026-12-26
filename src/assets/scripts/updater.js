@@ -349,7 +349,7 @@
 
             if (data.isReady) {
                 titleText.textContent = 'Pembaruan Siap Dipasang';
-                subText.textContent = 'Versi ' + data.latestVersion + ' sudah diunduh dan diverifikasi. Pilih pasang sekarang atau saat Anda menutup WhatsApp dengan tombol X.';
+                subText.textContent = 'Versi ' + data.latestVersion + ' sudah diunduh dan diverifikasi. Pilih pasang sekarang atau saat Anda menutup WhatsApp dengan tombol X. Semua akun WaDesk akan ditutup selama pemasangan; hanya akun ini yang dibuka kembali.';
                 btnText.textContent = 'Pasang Sekarang';
                 btnLater.textContent = 'Nanti (Pasang Saat Ditutup)';
             } else {

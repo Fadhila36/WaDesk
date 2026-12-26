@@ -8,6 +8,7 @@ use crate::webview::controller::WebViewHost;
 use crate::win32::dwm::set_dark_titlebar;
 use crate::win32::instance::{mark_window, show_message, show_window, WINDOW_CLASS};
 use crate::win32::qos::set_eco_qos;
+use crate::win32::shutdown::close_for_update_message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{w, Interface, PCWSTR};
@@ -260,6 +261,7 @@ impl AppWindow {
             .map_err(|e| WaDeskError::Win32(format!("CreateWindowExW failed: {}", e)))?;
 
             mark_window(hwnd, &config.profile_id)?;
+            crate::gui::updater::set_profile(&config.profile_id);
 
             // Set big & small icon on window frame and taskbar
             let _ = SendMessageW(
@@ -780,6 +782,12 @@ unsafe extern "system" fn wnd_proc(
         }
         _ if msg == show_message() => {
             restore_from_tray(hwnd);
+            LRESULT(0)
+        }
+        _ if msg == close_for_update_message() => {
+            // The update is already being installed; this instance must not start another one.
+            crate::gui::updater::cancel_scheduled_install();
+            PostQuitMessage(0);
             LRESULT(0)
         }
         _ if msg == taskbar_created_message() => {

@@ -345,6 +345,7 @@ window.addEventListener('load', async () => {
     const button = id => update.getElementById('wadesk-btn-'+id);
     const data = {latestVersion:'2.0.0', isReady:true};
     window.wadeskShowUpdateModal(data);
+    check(update.getElementById('wadesk-subtext').textContent.includes('Semua akun WaDesk akan ditutup'), 'install warns that all accounts close');
     button('close').click();
     window.wadeskShowUpdateModal(data);
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
