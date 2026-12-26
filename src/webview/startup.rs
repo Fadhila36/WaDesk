@@ -183,8 +183,8 @@ impl ExesInUse {
             .as_deref()
             .and_then(|v| v.split_whitespace().next());
         match version {
-            Some(version) if folder == version => Some(true),
-            Some(_) if is_version => None,
+            Some(version) if is_version && folder != version => None,
+            // Runtime lain dapat memakai versi yang sama, jadi versi saja bukan kepastian.
             _ => Some(false),
         }
     }
@@ -383,7 +383,8 @@ fn webview_text(
         env!("CARGO_PKG_VERSION"),
         webview2.unwrap_or("tidak diketahui")
     );
-    if is(ERROR_INVALID_STATE) {
+    // Pada tahap sesudahnya browser sudah berjalan dengan folder data itu.
+    if is(ERROR_INVALID_STATE) && matches!(failure.stage, Stage::Environment | Stage::Controller) {
         text.push_str(
             "• Mungkin proses WaDesk lain masih memakai folder data yang sama dengan \
              konfigurasi berbeda. Keluar dari WaDesk lewat ikon tray, lalu coba lagi.\n",
@@ -601,7 +602,7 @@ mod tests {
         // Hanya versinya yang diketahui: folder tanpa nomor versi tetap ditampilkan.
         for version in ["157.0.1.2", "157.0.1.2 beta"] {
             let version_only = exes(None, Some(version));
-            assert_eq!(version_only.matches(BROWSER), Some(true));
+            assert_eq!(version_only.matches(BROWSER), Some(false));
             assert_eq!(version_only.matches(old), None);
             assert_eq!(version_only.matches(system), Some(false));
             assert_eq!(version_only.matches(r"C:\msedgewebview2.exe"), Some(false));
@@ -674,6 +675,29 @@ mod tests {
 
         let text = webview_text(&failure(0x800702E4), None, &[], None);
         assert!(text.contains("administrator") && !text.contains("DPI"));
+    }
+
+    #[test]
+    fn another_process_is_suggested_only_until_the_controller_exists() {
+        for (stage, suggested) in [
+            (Stage::Runtime, false),
+            (Stage::Options, false),
+            (Stage::Environment, true),
+            (Stage::Controller, true),
+            (Stage::WebView, false),
+            (Stage::Popup, false),
+            (Stage::Messages, false),
+            (Stage::Scripts, false),
+            (Stage::Navigation, false),
+        ] {
+            let failure = StartupFailure {
+                stage,
+                ..failure(0x8007139F)
+            };
+            let text = webview_text(&failure, None, &[], None);
+            assert_eq!(text.contains("proses WaDesk lain"), suggested, "{stage:?}");
+            assert!(text.contains("Penyebab pastinya belum diketahui"));
+        }
     }
 
     #[test]
