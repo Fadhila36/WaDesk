@@ -219,10 +219,9 @@
                     deleteBtn.innerHTML = '🗑️';
                     deleteBtn.addEventListener('click', function(e) {
                         e.stopPropagation();
-                        if (confirm('Apakah Anda yakin ingin menghapus akun "' + acct.name + '"?')) {
-                            if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
-                                window.chrome.webview.postMessage({ type: 'remove_account', id: acct.id });
-                            }
+                        // Konfirmasi ditampilkan oleh aplikasi, bukan oleh halaman ini.
+                        if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+                            window.chrome.webview.postMessage({ type: 'remove_account', id: acct.id });
                         }
                     });
                     actionsDiv.appendChild(deleteBtn);

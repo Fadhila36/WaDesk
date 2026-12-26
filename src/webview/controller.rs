@@ -406,13 +406,15 @@ impl WebViewHost {
                             }
                             Some("remove_account") => {
                                 if let Some(id) = val.get("id").and_then(|i| i.as_str()) {
-                                    if id != crate::config::DEFAULT_PROFILE_ID && id != current_id {
-                                        let removed =
-                                            update_accounts(hwnd, |manifest| manifest.remove(id));
-                                        if let Some((manifest, _)) = removed {
-                                            render_accounts(hwnd, &manifest, &current_json);
-                                        }
-                                    }
+                                    let current_json = current_json.clone();
+                                    crate::gui::account_removal::start(
+                                        hwnd,
+                                        id.to_owned(),
+                                        current_id.clone(),
+                                        move |hwnd, manifest| {
+                                            render_accounts(hwnd, manifest, &current_json)
+                                        },
+                                    );
                                 }
                             }
                             Some("switch_account") => {

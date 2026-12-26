@@ -339,6 +339,9 @@ window.addEventListener('load', async () => {
     const accounts = document.getElementById('wadesk-overlay-root').shadowRoot;
     check(accounts.querySelector('.active .wadesk-row-name').textContent==='A <b>Work</b>', 'literal account name');
     check(!accounts.querySelector('.active .delete'),'protect active account');
+    window.wadeskRenderAccounts([{id:'default',name:'Utama'},{id:'work',name:'Kantor'},{id:'old',name:'Lama'}],'work');
+    accounts.querySelector('.delete').click();
+    check(accounts.querySelectorAll('.delete').length===1 && messages.at(-1).type==='remove_account' && messages.at(-1).id==='old' && count('switch_account')===0,'delete asks the app to confirm and remove only that account');
     document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
     check(!accounts.querySelector('.wadesk-backdrop.show'), 'Escape closes accounts');
     const update = document.getElementById('wadesk-update-root').shadowRoot;
