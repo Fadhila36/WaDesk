@@ -4,8 +4,9 @@
 #             +-- windows --+-- release   (master and v* tags only)
 #             +-- macos ----+
 #
-# macos runs for pull requests to master, master and v* tags. The pull request part
-# needs a trigger with the option "PR opened or pushed to, default branch and tag pushes".
+# macos runs for master and v* tags, and for pull requests to master when CircleCI
+# reports a pull_request event. GitHub OAuth projects may report only push events:
+# there, start the pipeline by hand with run-macos = true before merging.
 version: 2.1
 
 parameters:
