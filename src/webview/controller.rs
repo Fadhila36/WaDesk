@@ -1,5 +1,6 @@
 use crate::error::{Result, WaDeskError};
 use crate::webview::bridge::RpcCoordinator;
+use crate::webview::startup::{Stage, StartupFailure};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -83,9 +84,7 @@ pub fn ensure_webview2_installed() -> Result<()> {
         }
     }
 
-    Err(WaDeskError::WebView2(
-        "Microsoft Edge WebView2 Runtime is not installed".to_string(),
-    ))
+    Err(StartupFailure::runtime_missing().into())
 }
 
 /// Host controller yang membungkus ICoreWebView2 dan controller
@@ -110,7 +109,7 @@ impl WebViewHost {
         unsafe {
             env_options
                 .SetAdditionalBrowserArguments(w!("--disk-cache-size=104857600"))
-                .map_err(|e| WaDeskError::WebView2(format!("Cache configuration failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Options, e))?;
         }
 
         let data_dir_str = user_data_dir.to_string_lossy().to_string();
@@ -140,11 +139,11 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Environment creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Environment, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Environment result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Environment, e))?
         };
 
         let controller = {
@@ -164,11 +163,11 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Controller creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Controller, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Controller result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Controller, e))?
         };
 
         unsafe {
@@ -181,7 +180,7 @@ impl WebViewHost {
         let webview = unsafe {
             controller
                 .CoreWebView2()
-                .map_err(|e| WaDeskError::WebView2(format!("Failed to get CoreWebView2: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::WebView, e))?
         };
 
         // 2. Keep WhatsApp popups attached to their opener and WebView2 profile.

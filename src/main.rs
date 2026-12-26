@@ -219,7 +219,7 @@ fn main() -> anyhow::Result<()> {
     if wadesk::gui::updater::run_update_worker()? {
         return Ok(());
     }
-    windows_app::run()
+    wadesk::webview::startup::report(windows_app::run())
 }
 
 #[cfg(not(windows))]

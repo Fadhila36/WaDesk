@@ -162,6 +162,7 @@ Session storage, authentication credentials, and local settings are stored local
 %APPDATA%\WaDesk\webhooks.json             # Registered webhook notification URLs
 %APPDATA%\WaDesk\mcp.json                  # Loopback server discovery endpoint and bearer token
 %APPDATA%\WaDesk\mcp-token                 # DPAPI-encrypted API bearer token
+%APPDATA%\WaDesk\startup-errors.log        # Technical details of failed starts (max 64 KB)
 ```
 
 WaDesk does not transmit messages, chat logs, or account tokens to external telemetry servers. Network requests connect directly to `web.whatsapp.com` and GitHub for release checks.
