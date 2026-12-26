@@ -3,7 +3,7 @@
 use std::sync::mpsc;
 use wadesk::error::WaDeskError;
 use wadesk::webview::controller::WebViewHost;
-use wadesk::webview::startup::{Cause, Stage};
+use wadesk::webview::startup::{loaded_browser_exe, Cause, Stage};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller,
 };
@@ -59,14 +59,11 @@ fn open_with_default_options(hwnd: HWND, dir: &std::path::Path) -> ICoreWebView2
     rx.recv().unwrap()
 }
 
-// Fails before navigation, so WhatsApp Web is never loaded.
-#[test]
-#[ignore = "requires an interactive Windows desktop and WebView2"]
-fn conflicting_options_keep_their_hresult() {
+/// Jendela dan folder data sementara untuk satu test; APPDATA asli tidak dipakai.
+fn with_window(test: impl FnOnce(HWND, &std::path::Path)) {
     let root = std::env::temp_dir().join(format!("wadesk-startup-{}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     std::env::set_var("APPDATA", &root);
-    let profile = root.join("profile");
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         let hwnd = CreateWindowExW(
@@ -84,20 +81,9 @@ fn conflicting_options_keep_their_hresult() {
             None,
         )
         .unwrap();
-        let running = open_with_default_options(hwnd, &profile);
-        let result = WebViewHost::create(hwnd, &profile, "test");
-        running.Close().unwrap();
-        drop(running);
+        test(hwnd, &root.join("profile"));
         DestroyWindow(hwnd).unwrap();
         CoUninitialize();
-        match result {
-            Err(WaDeskError::WebView2Startup(failure)) => {
-                assert_eq!(failure.stage, Stage::Controller);
-                assert_eq!(failure.cause, Cause::Code(ERROR_INVALID_STATE.to_hresult()));
-            }
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(_) => panic!("the conflicting options were accepted"),
-        }
     }
     for _ in 0..20 {
         if std::fs::remove_dir_all(&root).is_ok() {
@@ -105,4 +91,43 @@ fn conflicting_options_keep_their_hresult() {
         }
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
+}
+
+fn assert_invalid_state<T>(result: wadesk::error::Result<T>, stage: Stage) {
+    match result {
+        Err(WaDeskError::WebView2Startup(failure)) => {
+            assert_eq!(failure.stage, stage);
+            assert_eq!(failure.cause, Cause::Code(ERROR_INVALID_STATE.to_hresult()));
+        }
+        Err(other) => panic!("unexpected error: {other}"),
+        Ok(_) => panic!("{stage:?} unexpectedly succeeded"),
+    }
+}
+
+// Only creates controllers. Navigation lives in WebViewHost::create, which is not called here.
+#[test]
+#[ignore = "requires an interactive Windows desktop and WebView2"]
+fn conflicting_options_keep_their_hresult() {
+    with_window(|hwnd, profile| {
+        let running = open_with_default_options(hwnd, profile);
+        let result = WebViewHost::create_controller(hwnd, profile);
+        unsafe { running.Close().unwrap() };
+        assert_invalid_state(result, Stage::Controller);
+        // The dialog relies on this to name the right compatibility entry.
+        assert!(loaded_browser_exe().is_some_and(|exe| exe.is_file()));
+    });
+}
+
+// The view is closed before each call, and the only URL used is about:blank.
+#[test]
+#[ignore = "requires an interactive Windows desktop and WebView2"]
+fn failures_after_the_controller_keep_their_hresult() {
+    with_window(|hwnd, profile| {
+        let controller = open_with_default_options(hwnd, profile);
+        let host = WebViewHost::attach(controller.clone(), hwnd, "test").unwrap();
+        unsafe { controller.Close().unwrap() };
+        assert_invalid_state(host.add_init_script("0"), Stage::Scripts);
+        assert_invalid_state(host.navigate("about:blank"), Stage::Navigation);
+        assert_invalid_state(WebViewHost::attach(controller, hwnd, "test"), Stage::Popup);
+    });
 }

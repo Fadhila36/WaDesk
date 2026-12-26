@@ -10,6 +10,7 @@ use windows::core::{w, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     ERROR_ELEVATION_REQUIRED, ERROR_INVALID_STATE, ERROR_SUCCESS, HWND,
 };
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumValueW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY, RRF_RT_REG_SZ,
@@ -40,6 +41,10 @@ pub enum Stage {
     Environment,
     Controller,
     WebView,
+    Popup,
+    Messages,
+    Scripts,
+    Navigation,
 }
 
 impl Stage {
@@ -50,6 +55,10 @@ impl Stage {
             Stage::Environment => "environment",
             Stage::Controller => "controller",
             Stage::WebView => "webview",
+            Stage::Popup => "popup",
+            Stage::Messages => "messages",
+            Stage::Scripts => "scripts",
+            Stage::Navigation => "navigation",
         }
     }
 }
@@ -117,18 +126,87 @@ struct Layer {
     /// Path lengkap; hanya untuk dialog karena dapat memuat nama pengguna Windows.
     path: String,
     flags: Vec<String>,
+    /// `false` jika tidak dapat dipastikan bahwa WaDesk memakai file ini.
+    in_use: bool,
 }
 
 fn exe_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 
-/// Flag yang relevan untuk satu nilai Layers, atau `None` jika exe atau flag-nya tidak berkaitan.
-fn match_layer(all_users: bool, path: &str, data: &str, own_exe: &str) -> Option<Layer> {
-    let is_browser = exe_name(path).eq_ignore_ascii_case(BROWSER_EXE);
-    if !is_browser && !exe_name(path).eq_ignore_ascii_case(own_exe) {
-        return None;
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+        || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// File exe yang dipakai proses ini; `None` berarti tidak dapat ditentukan.
+struct ExesInUse {
+    own: Option<PathBuf>,
+    browser: Option<PathBuf>,
+    webview2: Option<String>,
+}
+
+impl ExesInUse {
+    fn detect(webview2: Option<&str>) -> Self {
+        Self {
+            own: std::env::current_exe().ok(),
+            browser: loaded_browser_exe(),
+            webview2: webview2.map(str::to_owned),
+        }
     }
+
+    /// `None` jika bukan exe milik WaDesk, `Some(false)` jika mungkin tetapi tidak pasti.
+    fn matches(&self, path: &str) -> Option<bool> {
+        let name = exe_name(path);
+        let path = Path::new(path);
+        if !name.eq_ignore_ascii_case(BROWSER_EXE) {
+            return match &self.own {
+                Some(own) => (own.file_name()?.eq_ignore_ascii_case(name) && same_file(path, own))
+                    .then_some(true),
+                None => name.eq_ignore_ascii_case("wadesk.exe").then_some(false),
+            };
+        }
+        if let Some(browser) = &self.browser {
+            return same_file(path, browser).then_some(true);
+        }
+        // Runtime Evergreen memakai versi sebagai nama folder. Nama folder lain, misalnya runtime
+        // bawaan Windows, tidak menunjukkan versinya sehingga tidak boleh disembunyikan.
+        let folder = path
+            .parent()
+            .and_then(|p| p.file_name()?.to_str())
+            .unwrap_or_default();
+        let is_version =
+            folder.contains('.') && folder.chars().all(|c| c.is_ascii_digit() || c == '.');
+        // Kanal pratinjau menambahkan namanya setelah versi.
+        let version = self
+            .webview2
+            .as_deref()
+            .and_then(|v| v.split_whitespace().next());
+        match version {
+            Some(version) if folder == version => Some(true),
+            Some(_) if is_version => None,
+            _ => Some(false),
+        }
+    }
+}
+
+/// Browser dari runtime yang benar-benar dimuat WebView2 ke proses ini, termasuk runtime khusus:
+/// `<folder>\EBWebView\<arsitektur>\EmbeddedBrowserWebView.dll`. Kosong sebelum tahap environment.
+pub fn loaded_browser_exe() -> Option<PathBuf> {
+    let mut path = vec![0u16; 32768];
+    let len = unsafe {
+        let module = GetModuleHandleW(w!("EmbeddedBrowserWebView.dll")).ok()?;
+        GetModuleFileNameW(module, &mut path)
+    } as usize;
+    let dll = PathBuf::from(String::from_utf16(path.get(..len)?).ok()?);
+    let exe = dll.ancestors().nth(3)?.join(BROWSER_EXE);
+    exe.exists().then_some(exe)
+}
+
+/// Flag yang relevan untuk satu nilai Layers, atau `None` jika exe atau flag-nya tidak berkaitan.
+fn match_layer(all_users: bool, path: &str, data: &str, exes: &ExesInUse) -> Option<Layer> {
+    let in_use = exes.matches(path)?;
+    let is_browser = exe_name(path).eq_ignore_ascii_case(BROWSER_EXE);
     let flags: Vec<_> = data
         .split_whitespace()
         .map(str::to_ascii_uppercase)
@@ -140,11 +218,12 @@ fn match_layer(all_users: bool, path: &str, data: &str, own_exe: &str) -> Option
         all_users,
         path: path.to_owned(),
         flags,
+        in_use,
     })
 }
 
 /// Hanya membaca registry. Data nilai dibaca hanya untuk exe WebView2 dan WaDesk yang masih ada.
-fn read_layers(own_exe: &str) -> Vec<Layer> {
+fn read_layers(exes: &ExesInUse) -> Vec<Layer> {
     let mut found = Vec::new();
     for (root, all_users) in [(HKEY_CURRENT_USER, false), (HKEY_LOCAL_MACHINE, true)] {
         unsafe {
@@ -170,10 +249,7 @@ fn read_layers(own_exe: &str) -> Vec<Layer> {
                     break;
                 }
                 let path = String::from_utf16_lossy(&name[..len as usize]);
-                let exe = exe_name(&path);
-                if !(exe.eq_ignore_ascii_case(BROWSER_EXE) || exe.eq_ignore_ascii_case(own_exe))
-                    || !Path::new(&path).exists()
-                {
+                if exes.matches(&path).is_none() || !Path::new(&path).exists() {
                     continue;
                 }
                 let mut data = [0u16; 1024];
@@ -190,7 +266,7 @@ fn read_layers(own_exe: &str) -> Vec<Layer> {
                 if status == ERROR_SUCCESS {
                     let end = data.iter().position(|c| *c == 0).unwrap_or(data.len());
                     let data = String::from_utf16_lossy(&data[..end]);
-                    found.extend(match_layer(all_users, &path, &data, own_exe));
+                    found.extend(match_layer(all_users, &path, &data, exes));
                 }
             }
             let _ = RegCloseKey(key);
@@ -211,10 +287,11 @@ fn log_line(time: &str, webview2: Option<&str>, what: &str, layers: &[Layer]) ->
         .iter()
         .map(|layer| {
             format!(
-                "{}:{}:{}",
+                "{}:{}:{}{}",
                 if layer.all_users { "HKLM" } else { "HKCU" },
                 exe_name(&layer.path).to_ascii_lowercase(),
-                layer.flags.join("+")
+                layer.flags.join("+"),
+                if layer.in_use { "" } else { ":unconfirmed" }
             )
         })
         .collect();
@@ -284,6 +361,10 @@ fn webview_text(
         Stage::Environment => "pembuatan environment",
         Stage::Controller => "pembuatan controller",
         Stage::WebView => "penyiapan tampilan web",
+        Stage::Popup => "pemasangan penanganan popup",
+        Stage::Messages => "pemasangan penanganan pesan internal",
+        Stage::Scripts => "pemasangan skrip",
+        Stage::Navigation => "pembukaan WhatsApp Web",
     };
     let code = match failure.cause {
         Cause::Code(code) => format!("0x{:08X}", code.0),
@@ -330,12 +411,17 @@ fn webview_text(
         text.push_str("\nSetelan kompatibilitas yang mungkin berkaitan:\n");
         for layer in layers {
             text.push_str(&format!(
-                "• {} ({})\n  {}\n",
+                "• {} ({}{})\n  {}\n",
                 layer.flags.join(", "),
                 if layer.all_users {
                     "semua pengguna"
                 } else {
                     "pengguna ini"
+                },
+                if layer.in_use {
+                    ""
+                } else {
+                    "; belum pasti file ini yang dipakai WaDesk"
                 },
                 layer.path
             ));
@@ -399,8 +485,8 @@ fn error_kind(error: &anyhow::Error) -> &'static str {
     }
 }
 
-/// Laporkan kegagalan sebelum message loop. Panggil setelah jendela dan mutex profil dilepas,
-/// agar WaDesk dapat dibuka lagi selagi dialog masih tampil.
+/// Laporkan kegagalan sebelum message loop. Panggil setelah `AppWindow` dan mutex profil di-drop:
+/// jendela lalu tersembunyi (belum dihancurkan), dan WaDesk dapat dibuka lagi selagi dialog tampil.
 pub fn report(result: anyhow::Result<()>) -> anyhow::Result<()> {
     let Err(error) = result else { return Ok(()) };
     let version = webview2_version();
@@ -419,11 +505,7 @@ pub fn report(result: anyhow::Result<()>) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let own_exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "wadesk.exe".to_string());
-    let layers = read_layers(&own_exe);
+    let layers = read_layers(&ExesInUse::detect(version));
     let what = format!("stage={} hresult={}", failure.stage.id(), failure.code());
     let log = write_log(version, &what, &layers);
     if failure.cause != Cause::RuntimeMissing {
@@ -436,7 +518,16 @@ pub fn report(result: anyhow::Result<()>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    const BROWSER: &str = r"C:\Users\Budi\EdgeWebView\msedgewebview2.exe";
+    const BROWSER: &str = r"C:\Users\Budi\EdgeWebView\157.0.1.2\msedgewebview2.exe";
+    const OWN: &str = r"D:\App\WaDesk.exe";
+
+    fn exes(browser: Option<&str>, webview2: Option<&str>) -> ExesInUse {
+        ExesInUse {
+            own: Some(OWN.into()),
+            browser: browser.map(PathBuf::from),
+            webview2: webview2.map(str::to_owned),
+        }
+    }
 
     fn failure(code: u32) -> StartupFailure {
         StartupFailure::new(
@@ -446,7 +537,7 @@ mod tests {
     }
 
     fn layer(all_users: bool, data: &str) -> Layer {
-        match_layer(all_users, BROWSER, data, "wadesk.exe").unwrap()
+        match_layer(all_users, BROWSER, data, &exes(Some(BROWSER), None)).unwrap()
     }
 
     #[test]
@@ -469,7 +560,8 @@ mod tests {
 
     #[test]
     fn matches_only_relevant_exes_and_flags() {
-        let flags = |path, data| match_layer(false, path, data, "wadesk.exe").map(|l| l.flags);
+        let exes = exes(None, None);
+        let flags = |path, data| match_layer(false, path, data, &exes).map(|l| l.flags);
         let some = |flags: &[&str]| Some(flags.iter().map(|f| f.to_string()).collect::<Vec<_>>());
         assert_eq!(flags(BROWSER, "~ HIGHDPIAWARE"), some(&["HIGHDPIAWARE"]));
         assert_eq!(
@@ -480,7 +572,7 @@ mod tests {
             some(&["RUNASADMIN", "GDIDPISCALING", "DPIUNAWARE"])
         );
         assert_eq!(
-            flags(r"D:\App\WaDesk.exe", "~ RUNASADMIN HIGHDPIAWARE"),
+            flags(r"d:\app\wadesk.exe", "~ RUNASADMIN HIGHDPIAWARE"),
             some(&["HIGHDPIAWARE"])
         );
         assert_eq!(flags(BROWSER, "~ WIN7RTM"), None);
@@ -491,6 +583,72 @@ mod tests {
             flags(r"C:\msedgewebview2.exe\game.exe", "~ HIGHDPIAWARE"),
             None
         );
+    }
+
+    #[test]
+    fn matches_only_the_files_in_use() {
+        let old = r"C:\Users\Budi\EdgeWebView\156.0.9.9\msedgewebview2.exe";
+        let system = r"C:\Windows\System32\Microsoft-Edge-WebView\msedgewebview2.exe";
+
+        // Folder runtime yang dimuat diketahui: hanya file itu.
+        let known = exes(Some(system), Some("157.0.1.2"));
+        assert_eq!(known.matches(&system.to_uppercase()), Some(true));
+        assert_eq!(known.matches(BROWSER), None);
+        assert_eq!(known.matches(OWN), Some(true));
+        assert_eq!(known.matches(r"D:\Old\WaDesk.exe"), None);
+
+        // Hanya versinya yang diketahui: folder tanpa nomor versi tetap ditampilkan.
+        for version in ["157.0.1.2", "157.0.1.2 beta"] {
+            let version_only = exes(None, Some(version));
+            assert_eq!(version_only.matches(BROWSER), Some(true));
+            assert_eq!(version_only.matches(old), None);
+            assert_eq!(version_only.matches(system), Some(false));
+            assert_eq!(version_only.matches(r"C:\msedgewebview2.exe"), Some(false));
+        }
+
+        // Tidak ada yang diketahui: jangan sembunyikan apa pun.
+        let unknown = ExesInUse {
+            own: None,
+            ..exes(None, None)
+        };
+        for path in [BROWSER, old, system, r"D:\Old\WaDesk.exe"] {
+            assert_eq!(unknown.matches(path), Some(false));
+        }
+    }
+
+    #[test]
+    fn matches_the_same_file_through_another_spelling() {
+        let dir = std::env::temp_dir().join(format!("wadesk-exe-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let exe = dir.join("wadesk.exe");
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(dir.join("sub").join("wadesk.exe"), "").unwrap();
+        let exes = ExesInUse {
+            own: Some(exe),
+            ..exes(None, None)
+        };
+        let matches = |path: PathBuf| exes.matches(path.to_str().unwrap());
+        let same = matches(dir.join("sub").join("..").join("WADESK.EXE"));
+        let copy = matches(dir.join("sub").join("wadesk.exe"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((same, copy), (Some(true), None));
+    }
+
+    #[test]
+    fn uncertain_files_are_marked_in_the_dialog_and_log() {
+        let mut layer = layer(false, "~ HIGHDPIAWARE");
+        let dialog = |layer: &Layer| {
+            webview_text(
+                &failure(0x8007139F),
+                None,
+                std::slice::from_ref(layer),
+                None,
+            )
+        };
+        assert!(!dialog(&layer).contains("belum pasti file ini"));
+        layer.in_use = false;
+        assert!(dialog(&layer).contains("(pengguna ini; belum pasti file ini yang dipakai WaDesk)"));
+        assert!(log_line("t", None, "w", &[layer]).contains(":HIGHDPIAWARE:unconfirmed\n"));
     }
 
     #[test]
