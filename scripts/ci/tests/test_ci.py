@@ -549,6 +549,37 @@ class ReleaseTests(CiCase):
             self.release()
         self.assertEqual(self.stub()["calls"], [])
 
+    def test_macos_sidecar_of_an_asset_is_skipped(self):
+        workspace = self.build()
+        dmg = next((workspace / "assets").rglob("*.dmg"))
+        (dmg.parent / f"._{dmg.name}").write_text("attributes")
+        output = self.release()
+        self.assertIn(f"Skipping macOS metadata file ._{dmg.name}\n", output)
+        self.assertNotIn("._", (workspace / "assets/SHA256SUMS.txt").read_text())
+        (published,) = self.published()
+        self.assertEqual(
+            sorted(a["name"] for a in published["assets"]),
+            sorted([*release.expected_assets("1.0.29"), "SHA256SUMS.txt"]))
+
+    def test_macos_sidecar_does_not_replace_its_asset(self):
+        workspace = self.build()
+        dmg = next((workspace / "assets").rglob("*.dmg"))
+        dmg.rename(dmg.parent / f"._{dmg.name}")
+        with self.assertRaisesRegex(ver.CiError, f"Missing: {dmg.name}. Extra: none"):
+            self.release()
+        self.assertEqual(self.stub()["calls"], [])
+
+    def test_other_dot_underscore_files_are_refused(self):
+        workspace = self.build()
+        for name in ("._something", "._WaDesk-1.0.30-macOS-arm64.dmg"):
+            with self.subTest(name):
+                extra = workspace / "assets" / name
+                extra.write_text("x")
+                with self.assertRaisesRegex(ver.CiError, f"Missing: none. Extra: {name}"):
+                    self.release()
+                extra.unlink()
+        self.assertEqual(self.stub()["calls"], [])
+
     def test_corrupted_upload_is_never_published(self):
         self.build()
         with self.assertRaisesRegex(ver.CiError, "does not match"):

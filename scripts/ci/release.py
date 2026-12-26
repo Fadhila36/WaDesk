@@ -56,6 +56,11 @@ def collect_assets(folder: Path, version: str) -> dict[str, Path]:
     found = {path.name: path for path in folder.rglob("*") if path.is_file()}
     found.pop(SUMS, None)
     expected = set(expected_assets(version))
+    # macOS tar stores extended attributes as "._<name>" when the workspace is saved, and
+    # Linux unpacks them as ordinary files. Any other extra file still stops the release.
+    for name in sorted(set(found) & {f"._{asset}" for asset in expected}):
+        print(f"Skipping macOS metadata file {name}")
+        del found[name]
     if set(found) != expected:
         missing = ", ".join(sorted(expected - set(found))) or "none"
         extra = ", ".join(sorted(set(found) - expected)) or "none"
