@@ -1,5 +1,6 @@
 use std::path::Path;
 use wadesk::config::{Account, AccountsManifest, AppPaths, DEFAULT_PROFILE_ID};
+use wadesk::error::WaDeskError;
 
 #[test]
 fn test_default_profile_paths() {
@@ -194,10 +195,21 @@ fn accounts_writer_process() {
     let Ok(path) = std::env::var("WADESK_TEST_ACCOUNTS") else {
         return;
     };
+    let path = Path::new(&path);
+    let start = std::time::Instant::now();
     for i in 0..10 {
         let id = format!("{}-{i}", std::process::id());
-        AccountsManifest::update(Path::new(&path), |m| m.add_or_update(account(&id))).unwrap();
-        AccountsManifest::load_or_default(Path::new(&path)).unwrap();
+        // On a busy computer the other writers can hold the lock past the time limit. That must
+        // be reported and must save nothing; every other error fails the test.
+        while let Err(err) = AccountsManifest::update(path, |m| m.add_or_update(account(&id))) {
+            let timed_out =
+                matches!(&err, WaDeskError::Config(m) if m.contains("in use by another WaDesk"));
+            assert!(timed_out && start.elapsed().as_secs() < 60, "{err}");
+            let saved = AccountsManifest::load_or_default(path).unwrap();
+            assert!(saved.get(&id).is_none(), "saved, but reported as failed");
+        }
+        let saved = AccountsManifest::load_or_default(path).unwrap();
+        assert!(saved.get(&id).is_some(), "reported as saved, but lost");
     }
 }
 
@@ -207,7 +219,7 @@ fn processes_do_not_lose_each_others_accounts() {
     let children: Vec<_> = (0..4)
         .map(|_| {
             std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["accounts_writer_process", "--exact"])
+                .args(["accounts_writer_process", "--exact", "--nocapture"])
                 .env("WADESK_TEST_ACCOUNTS", dir.accounts())
                 .stdout(std::process::Stdio::null())
                 .spawn()
@@ -266,7 +278,6 @@ fn preference_changes_keep_the_other_fields_on_disk() {
 #[test]
 fn damaged_preferences_are_backed_up_and_never_read_as_defaults() {
     use wadesk::config::UserPreferences;
-    use wadesk::error::WaDeskError;
     for content in ["", "\0\0\0\0", r#"{"privacy_blur":tr"#, "{}"] {
         let dir = TempDir::new();
         let path = dir.0.join("prefs.json");

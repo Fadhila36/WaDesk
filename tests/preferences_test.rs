@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use wadesk::config::UserPreferences;
+use wadesk::error::WaDeskError;
 use wadesk::gui::window::{get_preferences, init_preferences, update_preferences};
 
 struct TempDir(PathBuf);
@@ -48,6 +50,16 @@ fn wait_for(path: &Path) {
     }
 }
 
+/// Tries again while the other test processes keep the file locked past the time limit.
+fn save(change: impl Fn(&mut UserPreferences)) {
+    let start = std::time::Instant::now();
+    while let Err(err) = update_preferences(&change) {
+        let timed_out =
+            matches!(&err, WaDeskError::Config(m) if m.contains("in use by another WaDesk"));
+        assert!(timed_out && start.elapsed().as_secs() < 60, "{err}");
+    }
+}
+
 /// Not a real test on its own: the tests below run it in separate processes.
 #[test]
 fn account_process() {
@@ -61,17 +73,17 @@ fn account_process() {
             std::fs::write(dir.join("started"), "").unwrap();
             wait_for(&dir.join("changed"));
             assert!(get_preferences().hide_notification_content);
-            let _ = update_preferences(|p| p.mute_on_minimize = false);
+            save(|p| p.mute_on_minimize = false);
         }
         "hide" => {
-            let _ = update_preferences(|p| p.hide_notification_content = true);
+            save(|p| p.hide_notification_content = true);
         }
         "damaged" => assert!(get_preferences().hide_notification_content),
         // Each writer owns one field and leaves it set.
         role => {
             for i in 0..20 {
                 let on = i == 19;
-                let _ = update_preferences(|p| match role {
+                save(|p| match role {
                     "0" => p.privacy_blur = on,
                     "1" => p.media_blur = on,
                     "2" => p.hide_notification_content = on,
