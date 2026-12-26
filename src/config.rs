@@ -9,8 +9,8 @@ pub const DEFAULT_PROFILE_ID: &str = "default";
 pub const APP_NAME: &str = "WaDesk";
 pub const APP_URL: &str = "https://web.whatsapp.com";
 pub const DEFAULT_MCP_PORT: u16 = 5987;
-/// Batas tunggu kunci accounts.json; dipanggil dari UI thread sehingga harus singkat.
-const ACCOUNTS_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Batas tunggu kunci accounts.json dan prefs.json; dipanggil dari UI thread sehingga harus singkat.
+const FILE_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Struktur paths untuk file dan direktori runtime WaDesk
 #[derive(Debug, Clone)]
@@ -152,7 +152,7 @@ impl AccountsManifest {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let _lock = lock_accounts(path)?;
+        let _lock = lock_file(path)?;
         let current = Self::read(path)?;
         let mut manifest = current.clone().unwrap_or_default();
         let value = change(&mut manifest);
@@ -163,27 +163,13 @@ impl AccountsManifest {
     }
 
     fn read(path: &Path) -> Result<Option<Self>> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let problem = match serde_json::from_slice::<Self>(&bytes) {
-            Ok(manifest) if !manifest.accounts.is_empty() => return Ok(Some(manifest)),
-            Ok(_) => "no accounts".to_string(),
-            Err(e) => e.to_string(),
-        };
-        // Named by content, so repeated reads of the same file keep one backup.
-        let digest = hex::encode(&Sha256::digest(&bytes)[..6]);
-        let backup = path.with_extension(format!("json.corrupt-{digest}"));
-        if !backup.exists() {
-            write_atomic(&backup, &bytes)?;
-        }
-        Err(WaDeskError::Config(format!(
-            "{} is damaged ({problem}); it was left unchanged, backup: {}",
-            path.display(),
-            backup.display()
-        )))
+        read_json(path, |manifest: &Self| {
+            if manifest.accounts.is_empty() {
+                Err("no accounts")
+            } else {
+                Ok(())
+            }
+        })
     }
 
     /// Hanya dipanggil dari `update`, selagi kunci dipegang.
@@ -232,22 +218,54 @@ impl AccountsManifest {
     }
 }
 
+/// `None` jika file belum ada. File yang rusak disalin ke cadangan dan menghasilkan
+/// `WaDeskError::Damaged`; file aslinya tidak diubah.
+fn read_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    check: impl FnOnce(&T) -> std::result::Result<(), &'static str>,
+) -> Result<Option<T>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let problem = match serde_json::from_slice::<T>(&bytes) {
+        Ok(value) => match check(&value) {
+            Ok(()) => return Ok(Some(value)),
+            Err(problem) => problem.to_string(),
+        },
+        Err(e) => e.to_string(),
+    };
+    // Named by content, so repeated reads of the same file keep one backup.
+    let digest = hex::encode(&Sha256::digest(&bytes)[..6]);
+    let backup = path.with_extension(format!("json.corrupt-{digest}"));
+    if !backup.exists() {
+        write_atomic(&backup, &bytes)?;
+    }
+    Err(WaDeskError::Damaged(format!(
+        "{} is damaged ({problem}); it was left unchanged, backup: {}",
+        path.display(),
+        backup.display()
+    )))
+}
+
 /// Kunci dilepas saat handle ditutup, termasuk ketika proses mati.
-fn lock_accounts(path: &Path) -> Result<std::fs::File> {
+fn lock_file(path: &Path) -> Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path.with_extension("json.lock"))?;
-    let deadline = Instant::now() + ACCOUNTS_LOCK_TIMEOUT;
+    let deadline = Instant::now() + FILE_LOCK_TIMEOUT;
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
-                return Err(WaDeskError::Config(
-                    "account list is in use by another WaDesk process".into(),
-                ));
+                return Err(WaDeskError::Config(format!(
+                    "{} is in use by another WaDesk process",
+                    path.display()
+                )));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
                 std::thread::sleep(Duration::from_millis(20));
@@ -318,24 +336,41 @@ impl Default for UserPreferences {
 }
 
 impl UserPreferences {
-    pub fn load_or_default(path: &Path) -> Self {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(prefs) = serde_json::from_slice::<UserPreferences>(&bytes) {
-                return prefs;
-            }
+    /// Dipakai saat preferensi tersimpan tidak dapat dibaca: pengaturan privasi dianggap
+    /// aktif, karena mungkin memang aktif sebelum file rusak.
+    pub fn protective() -> Self {
+        Self {
+            privacy_blur: true,
+            media_blur: true,
+            hide_notification_content: true,
+            ..Self::default()
         }
-        let default_prefs = Self::default();
-        let _ = default_prefs.save(path);
-        default_prefs
     }
 
-    pub fn save(&self, path: &Path) -> Result<()> {
+    /// `None` jika file belum ada. File yang rusak tidak pernah dianggap sebagai default.
+    pub fn read(path: &Path) -> Result<Option<Self>> {
+        read_json(path, |_| Ok(()))
+    }
+
+    /// Read-modify-write di bawah kunci antarproses, sehingga hanya bidang yang diubah
+    /// `change` yang berbeda dari isi file terbaru. `fallback` menjadi dasar jika file
+    /// belum ada atau rusak; salinan file yang rusak sudah dibuat sebelum diganti.
+    pub fn update(path: &Path, fallback: &Self, change: impl FnOnce(&mut Self)) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        let _lock = lock_file(path)?;
+        let current = match Self::read(path) {
+            Ok(current) => current,
+            Err(WaDeskError::Damaged(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let mut prefs = current.clone().unwrap_or_else(|| fallback.clone());
+        change(&mut prefs);
+        if current.as_ref() != Some(&prefs) {
+            write_atomic(path, serde_json::to_string_pretty(&prefs)?.as_bytes())?;
+        }
+        Ok(prefs)
     }
 
     pub fn is_update_suppressed(&self, version: &str, current_time_secs: u64) -> bool {

@@ -316,7 +316,7 @@ impl WebViewHost {
                             }
                             Some("privacy_toggle") => {
                                 if let Some(active) = val["enabled"].as_bool() {
-                                    crate::gui::window::update_preferences(|p| {
+                                    crate::gui::window::change_preferences(hwnd, |p| {
                                         p.privacy_blur = active
                                     });
                                     crate::gui::window::apply_preferences_to_hwnd(hwnd);

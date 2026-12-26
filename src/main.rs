@@ -138,7 +138,7 @@ mod windows_app {
             );
         }
 
-        wadesk::gui::window::init_preferences(&paths.prefs_file);
+        let preferences_error = wadesk::gui::window::init_preferences(&paths.prefs_file).err();
         wadesk::gui::window::init_cache_dir(&paths.user_data_dir);
         let window_state = WindowState::load_or_default(&paths.window_state_file);
         let mut window = AppWindow::create(
@@ -152,6 +152,9 @@ mod windows_app {
 
         if let Some(err) = accounts_error {
             wadesk::gui::window::report_accounts_error(window.hwnd, &err);
+        }
+        if let Some(err) = preferences_error {
+            wadesk::gui::window::report_preferences_error(window.hwnd, &err);
         }
 
         // 6. Attach active WebView2 instance to window & register MCP tool dispatcher

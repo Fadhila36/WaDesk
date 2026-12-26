@@ -14,6 +14,9 @@ pub enum WaDeskError {
     #[error("Configuration error: {0}")]
     Config(String),
 
+    #[error("Damaged file: {0}")]
+    Damaged(String),
+
     #[error("Authentication error: {0}")]
     Auth(String),
 

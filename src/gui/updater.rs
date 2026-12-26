@@ -142,13 +142,17 @@ pub fn snooze_update() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    crate::gui::window::update_preferences(|p| p.snooze_24h(now));
+    if let Err(err) = crate::gui::window::update_preferences(|p| p.snooze_24h(now)) {
+        eprintln!("Preferences: {err}");
+    }
 }
 
 /// Melewati notifikasi pembaruan untuk versi tertentu
 pub fn skip_update(version: &str) {
     PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
-    crate::gui::window::update_preferences(|p| p.skip_version(version));
+    if let Err(err) = crate::gui::window::update_preferences(|p| p.skip_version(version)) {
+        eprintln!("Preferences: {err}");
+    }
 }
 
 /// Membandingkan semver: mengembalikan true jika `latest` > `current`.

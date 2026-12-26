@@ -34,31 +34,67 @@ pub fn init_cache_dir(path: &std::path::Path) {
 static PREFS: std::sync::Mutex<Option<UserPreferences>> = std::sync::Mutex::new(None);
 static PREFS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-pub fn init_preferences(path: &std::path::Path) {
-    let prefs = UserPreferences::load_or_default(path);
-    *PREFS.lock().unwrap() = Some(prefs);
+/// Memuat preferensi. Jika file rusak atau tidak dapat dibaca, pengaturan privasi
+/// dianggap aktif dan error dikembalikan agar pengguna diberi tahu.
+pub fn init_preferences(path: &std::path::Path) -> Result<()> {
     *PREFS_PATH.lock().unwrap() = Some(path.to_path_buf());
+    let (prefs, result) = match UserPreferences::read(path) {
+        Ok(prefs) => (prefs.unwrap_or_default(), Ok(())),
+        Err(err) => (UserPreferences::protective(), Err(err)),
+    };
+    *PREFS.lock().unwrap() = Some(prefs);
+    result
 }
 
+/// Preferensi jendela ini. `hide_notification_content` selalu diambil dari file, karena
+/// akun lain dapat mengubahnya selagi proses ini berjalan. Jika file tidak dapat dibaca,
+/// nilai terakhir yang diketahui tetap berlaku.
 pub fn get_preferences() -> UserPreferences {
-    PREFS.lock().unwrap().clone().unwrap_or_default()
-}
-
-pub fn save_current_preferences() {
-    let prefs = PREFS.lock().unwrap().clone();
     let path = PREFS_PATH.lock().unwrap().clone();
-    if let (Some(prefs), Some(path)) = (prefs, path) {
-        let _ = prefs.save(&path);
+    let saved = path.and_then(|path| UserPreferences::read(&path).ok().flatten());
+    let mut prefs = PREFS.lock().unwrap();
+    if let (Some(prefs), Some(saved)) = (prefs.as_mut(), saved) {
+        prefs.hide_notification_content = saved.hide_notification_content;
+    }
+    prefs.clone().unwrap_or_default()
+}
+
+/// Menerapkan `change` pada jendela ini dan pada isi file terbaru, sehingga perubahan
+/// dari akun lain tidak tertimpa. Berikan nilai tetap, bukan `!nilai`: isi file dapat
+/// berbeda dari yang dilihat pengguna. Jika gagal disimpan, perubahan tetap berlaku
+/// sampai WaDesk ditutup.
+pub fn update_preferences<F: Fn(&mut UserPreferences)>(change: F) -> Result<()> {
+    let mut guard = PREFS.lock().unwrap();
+    let Some(prefs) = guard.as_mut() else {
+        return Ok(());
+    };
+    let fallback = prefs.clone();
+    change(prefs);
+    match PREFS_PATH.lock().unwrap().as_ref() {
+        Some(path) => UserPreferences::update(path, &fallback, change).map(|_| ()),
+        None => Ok(()),
     }
 }
 
-pub fn update_preferences<F: FnOnce(&mut UserPreferences)>(f: F) {
-    let mut p = PREFS.lock().unwrap();
-    if let Some(ref mut prefs) = *p {
-        f(prefs);
+/// Seperti `update_preferences`, dan memberi tahu pengguna jika gagal disimpan.
+pub fn change_preferences<F: Fn(&mut UserPreferences)>(hwnd: HWND, change: F) {
+    if let Err(err) = update_preferences(change) {
+        eprintln!("Preferences: {err}");
+        TrayIcon::show_balloon_static(
+            hwnd,
+            "Pengaturan tidak dapat disimpan",
+            "Perubahan hanya berlaku sampai WaDesk ditutup. Coba ubah lagi sebentar lagi.",
+        );
     }
-    drop(p);
-    save_current_preferences();
+}
+
+pub fn report_preferences_error(hwnd: HWND, err: &WaDeskError) {
+    eprintln!("Preferences: {err}");
+    TrayIcon::show_balloon_static(
+        hwnd,
+        "Pengaturan tidak dapat dibaca",
+        "Demi privasi, Privacy Blur, Media Blur dan Sembunyikan Isi Notifikasi diaktifkan. Periksa pengaturan di menu tray.",
+    );
 }
 
 pub fn apply_preferences_to_hwnd(hwnd: HWND) {
@@ -78,7 +114,8 @@ pub fn apply_preferences_to_hwnd(hwnd: HWND) {
 }
 
 pub fn toggle_privacy_blur(hwnd: HWND) {
-    update_preferences(|p| p.privacy_blur = !p.privacy_blur);
+    let enabled = !get_preferences().privacy_blur;
+    change_preferences(hwnd, |p| p.privacy_blur = enabled);
     apply_preferences_to_hwnd(hwnd);
 }
 
@@ -586,7 +623,8 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             }
         }
         2013 => {
-            update_preferences(|p| p.hide_notification_content = !p.hide_notification_content);
+            let enabled = !prefs.hide_notification_content;
+            change_preferences(hwnd, |p| p.hide_notification_content = enabled);
         }
         2001 => {
             let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -597,12 +635,8 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             }
         }
         2002 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.privacy_blur = !prefs.privacy_blur;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.privacy_blur;
+            change_preferences(hwnd, |p| p.privacy_blur = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2003 => {
@@ -612,30 +646,18 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             PostQuitMessage(0);
         }
         2005 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.media_blur = !prefs.media_blur;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.media_blur;
+            change_preferences(hwnd, |p| p.media_blur = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2006 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.auto_blur_inactive = !prefs.auto_blur_inactive;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.auto_blur_inactive;
+            change_preferences(hwnd, |p| p.auto_blur_inactive = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2007 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.mute_on_minimize = !prefs.mute_on_minimize;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.mute_on_minimize;
+            change_preferences(hwnd, |p| p.mute_on_minimize = enabled);
         }
         2008 => {
             crate::gui::updater::trigger_manual_update_or_install(hwnd);

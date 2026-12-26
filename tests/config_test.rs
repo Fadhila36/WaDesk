@@ -242,3 +242,70 @@ fn a_held_lock_times_out_instead_of_blocking() {
     drop(lock);
     AccountsManifest::update(&path, |m| m.add_or_update(account("late"))).unwrap();
 }
+
+fn set_hidden(prefs: &mut wadesk::config::UserPreferences) {
+    prefs.hide_notification_content = true;
+}
+
+#[test]
+fn preference_changes_keep_the_other_fields_on_disk() {
+    use wadesk::config::UserPreferences;
+    let dir = TempDir::new();
+    let path = dir.0.join("prefs.json");
+    let stale = UserPreferences::default();
+    assert_eq!(UserPreferences::read(&path).unwrap(), None);
+
+    UserPreferences::update(&path, &stale, set_hidden).unwrap();
+    // Another account still holds the old values in memory.
+    let saved = UserPreferences::update(&path, &stale, |p| p.media_blur = true).unwrap();
+    assert!(saved.hide_notification_content && saved.media_blur);
+    assert_eq!(UserPreferences::read(&path).unwrap(), Some(saved));
+    assert!(dir.files(".tmp").is_empty());
+}
+
+#[test]
+fn damaged_preferences_are_backed_up_and_never_read_as_defaults() {
+    use wadesk::config::UserPreferences;
+    use wadesk::error::WaDeskError;
+    for content in ["", "\0\0\0\0", r#"{"privacy_blur":tr"#, "{}"] {
+        let dir = TempDir::new();
+        let path = dir.0.join("prefs.json");
+        std::fs::write(&path, content).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                UserPreferences::read(&path),
+                Err(WaDeskError::Damaged(_))
+            ));
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+
+        let saved = UserPreferences::update(&path, &UserPreferences::protective(), |p| {
+            p.media_blur = false
+        })
+        .unwrap();
+        assert!(saved.hide_notification_content && saved.privacy_blur && !saved.media_blur);
+        assert_eq!(UserPreferences::read(&path).unwrap(), Some(saved));
+        let backups = dir.files(".corrupt-");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), content);
+    }
+}
+
+#[test]
+fn preferences_are_not_replaced_while_locked_or_unreadable() {
+    use wadesk::config::UserPreferences;
+    let dir = TempDir::new();
+    let path = dir.0.join("prefs.json");
+    let base = UserPreferences::default();
+    UserPreferences::update(&path, &base, |_| ()).unwrap();
+    let lock = std::fs::File::create(path.with_extension("json.lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(UserPreferences::update(&path, &base, set_hidden).is_err());
+    assert_eq!(UserPreferences::read(&path).unwrap(), Some(base.clone()));
+    drop(lock);
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(UserPreferences::update(&path, &base, set_hidden).is_err());
+    assert!(path.is_dir());
+}
