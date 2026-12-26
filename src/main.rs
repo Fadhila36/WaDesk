@@ -56,6 +56,24 @@ mod windows_app {
         }
     }
 
+    fn show_already_running(name: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+        let text: Vec<u16> = format!(
+            "Akun \"{name}\" sudah berjalan, tetapi jendelanya tidak ditemukan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi."
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                windows::core::PCWSTR(text.as_ptr()),
+                windows::core::w!("WaDesk"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
     pub fn run() -> anyhow::Result<()> {
         let (cli_profile_id, is_explicit, start_minimized) = parse_cli_args();
         let default_paths = AppPaths::for_profile(DEFAULT_PROFILE_ID);
@@ -86,16 +104,23 @@ mod windows_app {
         let profile_id = account.id.clone();
 
         let paths = AppPaths::for_profile(&profile_id);
-        paths.ensure_dirs()?;
-
         let window_title = format!("{} - {}", APP_NAME, account.name);
 
         // 1. Single Instance check per profile
         let guard = SingleInstanceGuard::acquire(&profile_id)?;
         if !guard.is_primary() {
-            guard.focus_existing_window(&window_title);
+            let found = guard.focus_existing_window(
+                &profile_id,
+                &window_title,
+                std::time::Duration::from_secs(5),
+            );
+            if !found && !start_minimized {
+                show_already_running(&account.name);
+            }
             return Ok(());
         }
+        // Setelah guard: folder akun yang sedang dihapus tidak boleh dibuat ulang.
+        paths.ensure_dirs()?;
 
         // 3. Audio session renaming di Windows Volume Mixer
         rename_audio_session(&window_title);
@@ -143,6 +168,7 @@ mod windows_app {
         let window_state = WindowState::load_or_default(&paths.window_state_file);
         let mut window = AppWindow::create(
             WindowConfig {
+                profile_id: profile_id.clone(),
                 title: window_title,
                 width: window_state.width,
                 height: window_state.height,

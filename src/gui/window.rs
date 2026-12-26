@@ -6,6 +6,7 @@ use crate::gui::tray::{
 };
 use crate::webview::controller::WebViewHost;
 use crate::win32::dwm::set_dark_titlebar;
+use crate::win32::instance::{mark_window, show_message, show_window, WINDOW_CLASS};
 use crate::win32::qos::set_eco_qos;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -21,10 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
     GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 static CACHE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -171,6 +172,21 @@ fn focus_page(hwnd: HWND) {
     }
 }
 
+/// Satu-satunya jalur untuk menampilkan kembali jendela dari tray.
+pub fn restore_from_tray(hwnd: HWND) {
+    show_window(hwnd);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if GetFocus() == hwnd {
+            focus_page(hwnd);
+        }
+    }
+    set_eco_qos(false);
+    if get_preferences().mute_on_minimize {
+        crate::win32::audio::set_audio_muted(false);
+    }
+}
+
 pub fn minimize_to_tray(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -182,6 +198,7 @@ pub fn minimize_to_tray(hwnd: HWND) {
 }
 
 pub struct WindowConfig {
+    pub profile_id: String,
     pub title: String,
     pub width: i32,
     pub height: i32,
@@ -205,7 +222,7 @@ impl AppWindow {
                 LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON(std::ptr::null_mut()))
             });
 
-            let class_name = w!("WaDeskWindowClass");
+            let class_name = WINDOW_CLASS;
 
             let wnd_class = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -241,6 +258,8 @@ impl AppWindow {
                 None,
             )
             .map_err(|e| WaDeskError::Win32(format!("CreateWindowExW failed: {}", e)))?;
+
+            mark_window(hwnd, &config.profile_id)?;
 
             // Set big & small icon on window frame and taskbar
             let _ = SendMessageW(
@@ -609,12 +628,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
     }
 
     if matches!(cmd.0, 2003 | 2008 | 2010 | 2011 | 2015) {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
-        set_eco_qos(false);
-        if prefs.mute_on_minimize {
-            crate::win32::audio::set_audio_muted(false);
-        }
+        restore_from_tray(hwnd);
     }
     match cmd.0 as u32 {
         2015 => eval_script_on_hwnd(
@@ -656,12 +670,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             change_preferences(hwnd, |p| p.hide_notification_content = enabled);
         }
         2001 => {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-            set_eco_qos(false);
-            if prefs.mute_on_minimize {
-                crate::win32::audio::set_audio_muted(false);
-            }
+            restore_from_tray(hwnd);
         }
         2002 => {
             let enabled = !prefs.privacy_blur;
@@ -769,6 +778,10 @@ unsafe extern "system" fn wnd_proc(
             ensure_icon(hwnd);
             LRESULT(0)
         }
+        _ if msg == show_message() => {
+            restore_from_tray(hwnd);
+            LRESULT(0)
+        }
         _ if msg == taskbar_created_message() => {
             ensure_icon(hwnd);
             LRESULT(0)
@@ -842,12 +855,7 @@ unsafe extern "system" fn wnd_proc(
             let evt = (lparam.0 & 0xFFFF) as u32;
             match evt {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | 0x405 => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    set_eco_qos(false);
-                    if get_preferences().mute_on_minimize {
-                        crate::win32::audio::set_audio_muted(false);
-                    }
+                    restore_from_tray(hwnd);
                     if evt == 0x405 {
                         eval_script_on_hwnd(
                             hwnd,
