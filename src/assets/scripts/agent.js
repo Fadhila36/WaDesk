@@ -111,8 +111,8 @@
         return null;
     }
 
-    function chatRows() {
-        var rows = qa('[data-testid="cell-frame-container"]');
+    function chatRows(parent) {
+        var rows = qa('[data-testid="cell-frame-container"]', parent);
         return rows.length ? rows : qa('#pane-side [role="listitem"], #pane-side [role="row"]');
     }
 
@@ -154,6 +154,32 @@
     function isEmpty(el) {
         return !boxText(el) && !el.querySelector('img');
     }
+
+    // Results can stay on screen for a moment after the search box is cleared.
+    var RESULTS_LINGER = 3000;
+    var lastSearch = -Infinity, watchingSearch = false;
+
+    function searchHasText() {
+        var box = searchBox();
+        if (!box || isEmpty(box)) return false;
+        lastSearch = Date.now();
+        return true;
+    }
+
+    // Follows a search until the box is empty, so one that starts and ends between two polls is noticed.
+    function watchSearch() {
+        if (watchingSearch || !searchHasText()) return;
+        watchingSearch = true;
+        setTimeout(function() { watchingSearch = false; watchSearch(); }, 250);
+    }
+
+    // Rich editors may cancel the input event, but not keyup.
+    ['input', 'keyup'].forEach(function(type) {
+        document.addEventListener(type, function(event) {
+            var box = searchBox();
+            if (box && box.contains(event.target)) watchSearch();
+        }, true);
+    });
 
     function focusBox(el) {
         el.focus();
@@ -350,10 +376,11 @@
         list_chats: function(args) {
             // Only the webhook watcher asks for this. Search results are not the chat list.
             if (args && args.report_search === true) {
-                var search = searchBox();
-                if (search && !isEmpty(search)) return { searching: true };
+                var hasText = searchHasText();
+                if (hasText || Date.now() - lastSearch < RESULTS_LINGER) return { searching: true, box_has_text: hasText };
             }
-            var rows = chatRows();
+            // Contact and member panels may use the same rows, so the watcher reads only the list.
+            var rows = chatRows(args && args.report_search === true ? q('#pane-side') : null);
             var result = [];
 
             rows.forEach(function(r) {
@@ -440,6 +467,7 @@
                 result = { opened: false, error: e.message };
             }
             var filtered = JSON.stringify(listState().titles);
+            searchHasText();
             if (!await clearOwned(searchBox, owned)) {
                 result.warning = 'chat search text could not be cleared';
             } else if (filtered !== JSON.stringify(before.titles)) {

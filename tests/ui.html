@@ -214,14 +214,41 @@ window.addEventListener('load', async () => {
     plainRows = false;
     setChats(['Rina', 'Sari']);
     const watch = {report_search: true};
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const isRecent = reply => reply.searching === true && reply.box_has_text === false;
+    await wait(3100);
     check((await call('list_chats', watch)).length === 2, 'webhook poll reads the chat list');
+    check((await call('open_chat', {name:'Sari'})).opened && isRecent(await call('list_chats', watch)), 'webhook poll skips results left by our own search');
+    await wait(3100);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after our own search');
+    for (const [type, held] of [['input', 100], ['keyup', 3500]]) {
+        search.textContent = 'Rina';
+        search.dispatchEvent(new Event(type, {bubbles: true}));
+        await wait(held);
+        search.textContent = '';
+        filter();
+        check(isRecent(await call('list_chats', watch)), 'webhook poll notices a search that ended before it, after ' + type);
+        await wait(3100);
+        check((await call('list_chats', watch)).length === 2, 'webhook poll resumes after that search');
+    }
+    const panel = document.createElement('div');
+    panel.innerHTML = '<div data-testid="cell-frame-container"><div data-testid="cell-frame-title"><span title="Rina">Rina</span></div></div>';
+    document.body.append(panel);
+    check((await call('list_chats', watch)).length === 2, 'webhook poll ignores rows outside the chat list');
+    check((await call('list_chats')).length === 3, 'public list_chats still reads the whole page');
+    pane.id = 'renamed';
+    check((await call('list_chats', watch)).length === 3, 'webhook poll reads the whole page without a chat list');
+    pane.id = 'pane-side';
+    panel.remove();
     for (const text of ['Rina', '<img src="data:,x">']) {
         search.innerHTML = text;
-        check((await call('list_chats', watch)).searching === true, 'webhook poll reports a search: ' + (text === 'Rina' ? 'text' : 'emoji image'));
+        result = await call('list_chats', watch);
+        check(result.searching === true && result.box_has_text === true, 'webhook poll reports a search: ' + (text === 'Rina' ? 'text' : 'emoji image'));
         const listed = await call('list_chats');
         check(listed.length === 2 && Object.keys(listed[0]).join() === 'name,preview,unread,active', 'public list_chats keeps its shape during a search');
     }
     searchHost.remove();
+    await wait(3100);
     check((await call('list_chats', watch)).length === 2, 'webhook poll works without a search box');
     pane.before(searchHost);
     search.textContent = '';

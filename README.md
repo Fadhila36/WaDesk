@@ -195,7 +195,7 @@ WaDesk checks the chat list about every 4 seconds and compares unread badges and
 It can miss:
 - a message that never shows a badge when WaDesk checks, for example because you read it at once
 - a message with the same text and unread count as one already seen, if WaDesk never saw the chat without a badge in between; this includes a chat that was out of view while you read it on your phone
-- a message that replaces another at the same unread count within one check, for example when the sender answers your reply within a few seconds
+- a message that replaces another at the same unread count within one check, for example when the sender answers your reply within a few seconds; the time between checks grows to about 8 seconds after a search, including the one `/send` and `/open` make to find a chat
 - messages that arrive while the list first loads after WaDesk starts
 - some messages from chats that share a name
 
@@ -204,7 +204,7 @@ It can report without a new message:
 - a chat that comes back into view with a changed preview, such as "typing…" or an edited message
 - chats that share a name but have not been in the list together, each time you scroll from a read one to an unread one
 
-**Search:** detection pauses while the WhatsApp search box contains text, and resumes within about 8 seconds after you clear it. Chats that are still unread are then reported once each, with their latest text; messages read in the meantime are not reported. There is no time limit, so text left in the box stops events until it is cleared. If WaDesk cannot find the search box, for example after a WhatsApp update, detection continues during a search, and search results can cause false or missed events.
+**Search:** detection pauses while the WhatsApp search box contains text, and resumes within about 8 seconds after you clear it. Chats with new unread messages are then reported once each, with their latest text; messages read in the meantime are not reported. There is no time limit, so text left in the box stops events until it is cleared. WaDesk can cause this itself if it cannot clear the text it typed for `/send` or `/open`; the reply then contains a `warning`, and later calls are refused until you clear the box. Each pause is written once to WaDesk's standard error output, without the text; you only see it if you start WaDesk with that output redirected. If WaDesk cannot find the search box, for example after a WhatsApp update, detection continues during a search, and search results can cause false or missed events.
 
 Deleting `webhooks.json` stops delivery within about 8 seconds, or a little longer while WhatsApp is slow to respond.
 

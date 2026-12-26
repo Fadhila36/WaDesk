@@ -159,11 +159,12 @@ pub struct UnreadTracker {
 }
 
 impl UnreadTracker {
-    /// Records a poll made during a search. Its rows are results, not the chat list, and may
-    /// linger just after the search is cleared, so the next poll is ignored too.
-    pub fn skip_search(&mut self) {
+    /// Records a poll made during a search. Its rows are results, not the chat list. While the
+    /// box has text, the next poll is ignored too: results may linger just after it is cleared.
+    /// Otherwise the page has already waited for them, and they are gone by the next poll.
+    pub fn skip_search(&mut self, box_has_text: bool) {
         self.polls += 1;
-        self.after_search = true;
+        self.after_search = box_has_text;
     }
 
     /// Returns the chats with new messages. The list is still loading until a poll adds no
@@ -390,6 +391,7 @@ pub async fn run_webhook_watcher_task(
     let mut sender = WebhookSender::new(client, secret, RETRY_DELAYS);
     let mut config = ConfigReader::default();
     let mut interval = tokio::time::interval(Duration::from_secs(4));
+    let mut paused = false;
 
     loop {
         interval.tick().await;
@@ -411,12 +413,18 @@ pub async fn run_webhook_watcher_task(
             continue;
         };
         if val["searching"] == true {
-            tracker.skip_search();
+            let box_has_text = val["box_has_text"] == true;
+            tracker.skip_search(box_has_text);
+            if box_has_text && !paused {
+                eprintln!("Webhooks paused: the WhatsApp search box contains text");
+            }
+            paused = box_has_text;
             continue;
         }
         let Ok(chats) = serde_json::from_value::<Vec<ChatItem>>(val) else {
             continue;
         };
+        paused = false;
         let time = rfc3339_utc(SystemTime::now());
         for chat in tracker.observe(&chats) {
             sender.send(WebhookPayload {

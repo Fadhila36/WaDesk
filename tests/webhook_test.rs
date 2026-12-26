@@ -100,7 +100,21 @@ fn chat_that_disappears_and_returns_is_silent() {
 
 /// A poll during a search that shows `results`. The agent reports the search instead of them.
 fn search_poll(tracker: &mut UnreadTracker, _results: &[Row]) {
-    tracker.skip_search();
+    tracker.skip_search(true);
+}
+
+#[test]
+fn search_seen_only_afterwards_skips_one_poll() {
+    let rows = [("Alice", 1, "ok")];
+    let mut tracker = loaded(&rows);
+    tracker.skip_search(false);
+    let new = ("Alice", 2, "baru");
+    assert_eq!(poll(&mut tracker, &[new]), [event(new)]);
+    // The box was cleared before this second report, so its results are gone too.
+    tracker.skip_search(true);
+    tracker.skip_search(false);
+    let new = ("Alice", 3, "lagi");
+    assert_eq!(poll(&mut tracker, &[new]), [event(new)]);
 }
 
 #[test]
@@ -468,7 +482,7 @@ static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// be told about a search. Returns the first event.
 async fn first_event(
     name: &str,
-    reply: impl Fn(usize, bool) -> Value + Send + Sync + 'static,
+    reply: impl Fn(usize, bool) -> Result<Value, String> + Send + Sync + 'static,
 ) -> Value {
     use wadesk::server::mcp::set_global_tool_dispatcher;
     use wadesk::webhooks::watcher::run_webhook_watcher_task;
@@ -478,7 +492,7 @@ async fn first_event(
         let mut poll = polls.lock().unwrap();
         *poll += 1;
         let reply = reply(*poll, args["report_search"] == true);
-        Box::pin(async move { Ok(reply) })
+        Box::pin(async move { reply })
     }));
     let (receiver, url) = Receiver::start(&[]).await;
     let file = std::env::temp_dir().join(format!("wadesk_{name}_{}.json", std::process::id()));
@@ -508,21 +522,53 @@ async fn watcher_ignores_the_list_during_a_search() {
     let body = first_event("search", |poll, tells_search| {
         let alice =
             |unread, preview| json!({"name": "Alice", "unread": unread, "preview": preview});
-        match poll {
+        Ok(match poll {
             1 | 2 => json!([alice(1, "ok")]),
-            3 if tells_search => json!({"searching": true}),
+            3 if tells_search => json!({"searching": true, "box_has_text": true}),
             // Search results: the chat itself and two of its messages.
             3 => json!([alice(1, "ok"), alice(0, "x"), alice(0, "y")]),
             4 => json!([alice(1, "ok")]),
             5 => json!([alice(0, "ok")]),
             _ => json!([alice(1, "ok")]),
-        }
+        })
     })
     .await;
     assert_eq!(
         (&body["chat"], &body["text"]),
         (&json!("Alice"), &json!("ok"))
     );
+}
+
+/// Not a real test on its own: the test below reads what it logs.
+#[tokio::test]
+async fn pause_process() {
+    if std::env::var_os("WADESK_TEST_PAUSE").is_none() {
+        return;
+    }
+    first_event("pause", |poll, _| {
+        let alice = |unread| json!([{"name": "Alice", "unread": unread, "preview": "ok"}]);
+        Ok(match poll {
+            1 | 2 => alice(1),
+            // Left by our own search, which is no reason to log.
+            3 => json!({"searching": true, "box_has_text": false}),
+            4 | 5 => json!({"searching": true, "box_has_text": true}),
+            6 => alice(1),
+            _ => alice(2),
+        })
+    })
+    .await;
+}
+
+#[test]
+fn a_pause_is_logged_once() {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["pause_process", "--exact", "--nocapture"])
+        .env("WADESK_TEST_PAUSE", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(log.matches("Webhooks paused").count(), 1, "{log}");
 }
 
 #[tokio::test]
