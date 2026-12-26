@@ -85,12 +85,14 @@ fn with_window(test: impl FnOnce(HWND, &std::path::Path)) {
         DestroyWindow(hwnd).unwrap();
         CoUninitialize();
     }
-    for _ in 0..20 {
-        if std::fs::remove_dir_all(&root).is_ok() {
+    // The browser keeps its files open for a while after the view is closed.
+    for _ in 0..240 {
+        if std::fs::remove_dir_all(&root).is_ok() || !root.exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
+    assert!(!root.exists(), "test profile was not deleted: {root:?}");
 }
 
 fn assert_invalid_state<T>(result: wadesk::error::Result<T>, stage: Stage) {
