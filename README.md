@@ -174,6 +174,12 @@ WaDesk does not transmit messages, chat logs, or account tokens to external tele
 - **Installer**: Download `WaDesk-Setup-<version>-x86_64.exe` from the latest release to install Start Menu and desktop shortcuts.
 - **Portable**: Download `WaDesk-<version>-Windows-x86_64.zip`, extract to any folder, and run `wadesk.exe`.
 
+#### Uninstalling
+
+Choose **Keluar** in the tray menu of every running profile, then uninstall WaDesk from Windows Settings. The uninstaller asks whether to keep or delete your data, and asks again before deleting. Keeping it is the default, and a silent uninstall always keeps it.
+
+Deleting removes `%APPDATA%\WaDesk`: the login sessions of all accounts, settings and tokens on this computer. This cannot be undone. The device stays listed in WhatsApp on your phone until you remove it under **Linked devices**. Data of other Windows users is never removed. Portable copies use the same folder, so their data is deleted too; if you only use the portable version, close WaDesk and delete that folder yourself.
+
 ### macOS
 
 Download `WaDesk-<version>-macOS-Universal.dmg` (supports both Apple Silicon and Intel systems):
@@ -227,6 +233,9 @@ python tests/run_ui.py
 
 # Optional Windows smoke test with an empty WebView2 profile and a network connection
 cargo test --locked --test webview_call_test -- --ignored --nocapture
+
+# Optional Windows uninstaller test, needs Inno Setup 6 and installs a separate test variant
+cargo test --locked --test uninstaller_test -- --ignored --nocapture
 
 # Compile an optimized release binary
 cargo build --release
