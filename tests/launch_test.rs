@@ -1,37 +1,35 @@
 #![cfg(windows)]
-//! Starts the real program with a temporary configuration folder. A file in place of the
-//! session folder stops it right where an account opens, so no window or WhatsApp appears.
+//! Starts the real program with a temporary configuration folder, on a separate desktop. A file
+//! in place of the session folder stops it right where an account opens, so WhatsApp never does.
+//! It then shows the startup error, which these tests close.
 
+mod common;
+
+use common::{alone_on_separate_desktop, current_desktop, dialogs, DESKTOP_PREFIX};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{mpsc, Mutex, MutexGuard};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use wadesk::config::AccountsManifest;
 use wadesk::win32::instance::SingleInstanceGuard;
 use wadesk::win32::shutdown::{acquire_update_lock, on_update_notice, update_in_progress};
-
-/// The update lock applies to every launch, so these tests run one at a time.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 struct Setup {
     root: PathBuf,
     id: String,
-    _lock: MutexGuard<'static, ()>,
 }
 
 impl Setup {
     fn new() -> Self {
-        let lock = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(current_desktop().starts_with(DESKTOP_PREFIX));
         let id = format!("test_{:016x}", rand::random::<u64>());
         let root = std::env::temp_dir().join(format!("wadesk_launch_{id}"));
         let profile = root.join("WaDesk").join("profiles").join(&id);
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::write(profile.join("UserData"), "").unwrap();
-        Self {
-            root,
-            id,
-            _lock: lock,
-        }
+        Self { root, id }
     }
 
     fn accounts(&self) -> PathBuf {
@@ -63,7 +61,7 @@ impl Drop for Setup {
     }
 }
 
-fn wait_until(what: &str, done: impl Fn() -> bool) {
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed().as_secs() < 30, "{what}");
@@ -72,9 +70,22 @@ fn wait_until(what: &str, done: impl Fn() -> bool) {
 }
 
 /// Whether the program went on to open the account, instead of exiting by itself.
-fn opened(program: Child) -> bool {
+fn opened(mut program: Child) -> bool {
+    let mut reported = false;
+    wait_until("the program did not exit", || {
+        for dialog in dialogs() {
+            if dialog.process_id == program.id() && dialog.title == "WaDesk - Gagal Memulai" {
+                reported = true;
+                unsafe {
+                    let _ = PostMessageW(dialog.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        program.try_wait().unwrap().is_some()
+    });
     let output = program.wait_with_output().unwrap();
     let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(reported, !output.status.success(), "{error}");
     if output.status.success() {
         return false;
     }
@@ -94,9 +105,12 @@ fn updater_process() {
 
 #[test]
 fn nothing_opens_while_an_update_is_installed() {
+    if !alone_on_separate_desktop("nothing_opens_while_an_update_is_installed") {
+        return;
+    }
     let setup = Setup::new();
     let (tx, notices) = mpsc::channel();
-    on_update_notice(move || tx.send(()).unwrap()).unwrap();
+    let _notice = on_update_notice(move || tx.send(()).unwrap()).unwrap();
     let update = acquire_update_lock().unwrap();
     assert!(update.is_primary(), "another update is running");
 
@@ -115,6 +129,9 @@ fn nothing_opens_while_an_update_is_installed() {
 
 #[test]
 fn a_crashed_updater_does_not_block_later_launches() {
+    if !alone_on_separate_desktop("a_crashed_updater_does_not_block_later_launches") {
+        return;
+    }
     let setup = Setup::new();
     let started = setup.root.join("started");
     let mut updater = Command::new(std::env::current_exe().unwrap())
@@ -134,6 +151,9 @@ fn a_crashed_updater_does_not_block_later_launches() {
 
 #[test]
 fn a_launch_takes_over_when_the_running_instance_exits() {
+    if !alone_on_separate_desktop("a_launch_takes_over_when_the_running_instance_exits") {
+        return;
+    }
     let setup = Setup::new();
     let running = SingleInstanceGuard::acquire(&setup.id).unwrap();
     let program = setup.start(&["--minimized"]);
@@ -144,6 +164,9 @@ fn a_launch_takes_over_when_the_running_instance_exits() {
 
 #[test]
 fn an_account_deleted_during_a_launch_stays_deleted() {
+    if !alone_on_separate_desktop("an_account_deleted_during_a_launch_stays_deleted") {
+        return;
+    }
     let setup = Setup::new();
     // Deleting holds the mutex of the account until its entry is gone.
     let deleting = SingleInstanceGuard::acquire(&setup.id).unwrap();

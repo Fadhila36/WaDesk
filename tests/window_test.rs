@@ -2,6 +2,12 @@
 //! Real windows on a separate desktop, so nothing appears on the user's screen and no
 //! WaDesk window of the user can be found or closed.
 
+mod common;
+
+use common::{
+    alone_on_separate_desktop, current_desktop, dialogs, on_separate_desktop, unique_name,
+    DESKTOP_PREFIX,
+};
 use std::cell::RefCell;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,123 +18,9 @@ use wadesk::win32::instance::{
     instance_windows, launch, InstanceWindow, Launch, SingleInstanceGuard,
 };
 use wadesk::win32::shutdown::{close_all_instances, Blocked};
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::System::Threading::{
-    CreateProcessW, GetCurrentThreadId, GetExitCodeProcess, WaitForSingleObject,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
-};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-const DESKTOP_PREFIX: &str = "wadesk_test_";
-
-#[link(name = "user32")]
-extern "system" {
-    fn CreateDesktopW(
-        name: *const u16,
-        device: *const u16,
-        mode: *const u16,
-        flags: u32,
-        access: u32,
-        security: *const u8,
-    ) -> *mut u8;
-    fn CloseDesktop(desktop: *mut u8) -> i32;
-    fn GetThreadDesktop(thread: u32) -> *mut u8;
-    fn GetUserObjectInformationW(
-        object: *mut u8,
-        index: i32,
-        info: *mut u16,
-        length: u32,
-        needed: *mut u32,
-    ) -> i32;
-}
-
-fn current_desktop() -> String {
-    const UOI_NAME: i32 = 2;
-    let mut name = [0u16; 128];
-    unsafe {
-        let desktop = GetThreadDesktop(GetCurrentThreadId());
-        let size = std::mem::size_of_val(&name) as u32;
-        let read = GetUserObjectInformationW(desktop, UOI_NAME, name.as_mut_ptr(), size, &mut 0);
-        assert_ne!(read, 0, "unknown desktop");
-    }
-    let len = name.iter().position(|c| *c == 0).unwrap();
-    String::from_utf16_lossy(&name[..len])
-}
-
-/// Returns true in a process on a separate desktop. Otherwise starts the named test again in
-/// such a process and checks its result. Like the application, every window test has its own
-/// process: the shell keeps the taskbar window per process.
-fn on_separate_desktop(test: &str) -> bool {
-    if current_desktop().starts_with(DESKTOP_PREFIX) {
-        // Never outlive the parent's wait.
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(60));
-            eprintln!("the window test did not finish");
-            std::process::exit(1);
-        });
-        return true;
-    }
-    let desktop = unique_name();
-    let code = run_on_desktop(&desktop, test);
-    let data = std::env::temp_dir().join(&desktop);
-    for _ in 0..240 {
-        if !data.exists() || std::fs::remove_dir_all(&data).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    assert!(!data.exists(), "test data was not deleted: {data:?}");
-    assert_eq!(code, 0, "{test} failed on its desktop");
-    false
-}
-
-/// Runs one test of this executable on a new desktop and returns the exit code.
-fn run_on_desktop(desktop: &str, test: &str) -> u32 {
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let exe = std::env::current_exe().unwrap();
-    let mut command = wide(&format!(
-        "\"{}\" {test} --exact --include-ignored --nocapture",
-        exe.display()
-    ));
-    let mut name = wide(desktop);
-    unsafe {
-        let null = std::ptr::null();
-        let handle = CreateDesktopW(name.as_ptr(), null, null, 0, GENERIC_ALL, null.cast());
-        assert!(!handle.is_null(), "no test desktop");
-        let startup = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(name.as_mut_ptr()),
-            ..Default::default()
-        };
-        let mut process = PROCESS_INFORMATION::default();
-        CreateProcessW(
-            PCWSTR::null(),
-            PWSTR(command.as_mut_ptr()),
-            None,
-            None,
-            false,
-            PROCESS_CREATION_FLAGS(0),
-            None,
-            PCWSTR::null(),
-            &startup,
-            &mut process,
-        )
-        .unwrap();
-        WaitForSingleObject(process.hProcess, 90_000);
-        let mut code = 0;
-        GetExitCodeProcess(process.hProcess, &mut code).unwrap();
-        let _ = CloseHandle(process.hThread);
-        let _ = CloseHandle(process.hProcess);
-        CloseDesktop(handle);
-        code
-    }
-}
-
-fn unique_name() -> String {
-    format!("{DESKTOP_PREFIX}{:016x}", rand::random::<u64>())
-}
 
 fn create(profile: &str, title: &str, maximized: bool) -> AppWindow {
     AppWindow::create(
@@ -306,7 +198,7 @@ fn an_instance_that_does_not_close_is_reported_and_left_running() {
 
 #[test]
 fn a_second_launch_does_not_keep_a_stopped_account_running() {
-    if !on_separate_desktop("a_second_launch_does_not_keep_a_stopped_account_running") {
+    if !alone_on_separate_desktop("a_second_launch_does_not_keep_a_stopped_account_running") {
         return;
     }
     struct Running(Child);
@@ -316,18 +208,6 @@ fn a_second_launch_does_not_keep_a_stopped_account_running() {
             let _ = self.0.wait();
         }
     }
-    unsafe extern "system" fn find_dialog(hwnd: HWND, found: LPARAM) -> BOOL {
-        let (process, dialog) = &mut *(found.0 as *mut (u32, HWND));
-        let mut class = [0u16; 16];
-        let len = GetClassNameW(hwnd, &mut class) as usize;
-        let mut owner = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut owner));
-        if owner == *process && String::from_utf16_lossy(&class[..len]) == "#32770" {
-            *dialog = hwnd;
-        }
-        true.into()
-    }
-
     let id = unique_name();
     // The parent process deletes this folder. A file in place of the session folder stops the
     // program before it opens a window or WhatsApp, should it get that far.
@@ -345,12 +225,12 @@ fn a_second_launch_does_not_keep_a_stopped_account_running() {
             .spawn()
             .unwrap(),
     );
-    let mut found = (second.0.id(), HWND::default());
+    let process_id = second.0.id();
+    let mut dialog = HWND::default();
     let message_is_open = pump(
-        || unsafe {
-            let found = &mut found as *mut (u32, HWND);
-            let _ = EnumWindows(Some(find_dialog), LPARAM(found as isize));
-            !(*found).1.is_invalid()
+        || {
+            let found = dialogs().into_iter().find(|d| d.process_id == process_id);
+            found.map(|d| dialog = d.hwnd).is_some()
         },
         Duration::from_secs(20),
     );
@@ -360,7 +240,7 @@ fn a_second_launch_does_not_keep_a_stopped_account_running() {
         SingleInstanceGuard::acquire(&id).unwrap().is_primary(),
         "the message keeps the account running"
     );
-    unsafe { PostMessageW(found.1, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    unsafe { PostMessageW(dialog, WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
     assert!(second.0.wait().unwrap().success());
 }
 
