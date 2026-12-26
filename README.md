@@ -202,6 +202,8 @@ It can miss:
 It can report without a new message:
 - an old unread chat, once, when scrolling or a filter such as **Unread** first brings it into the list
 - a chat that comes back into view with a changed preview, such as "typing…" or an edited message
+- an unread chat with a changed preview, such as "typing…", right after a check that failed or was skipped because of a search: WaDesk then treats every chat as having been out of view
+- an old message again when the unread count falls, for example three unread "pagi", then "typing…", then one unread "pagi" because you read part of the chat on your phone
 - chats that share a name but have not been in the list together, each time you scroll from a read one to an unread one
 
 **Search:** detection pauses while the WhatsApp search box contains text, and resumes within about 8 seconds after you clear it. Chats with new unread messages are then reported once each, with their latest text; messages read in the meantime are not reported. There is no time limit, so text left in the box stops events until it is cleared. WaDesk can cause this itself if it cannot clear the text it typed for `/send` or `/open`; the reply then contains a `warning`, and later calls are refused until you clear the box. Each pause is written once to WaDesk's standard error output, without the text; you only see it if you start WaDesk with that output redirected. If WaDesk cannot find the search box, for example after a WhatsApp update, detection continues during a search, and search results can cause false or missed events.
