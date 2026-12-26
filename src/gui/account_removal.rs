@@ -1,6 +1,6 @@
 //! Menghapus akun beserta sesi WhatsApp-nya. Penghapusan tidak dapat dibatalkan, jadi hanya
-//! `profiles\<id>`, `mcp-token-<id>` dan `mcp-<id>.json` milik akun itu yang boleh disentuh
-//! dan setiap keraguan berarti menolak.
+//! `profiles\<id>`, `mcp-token-<id>`, `mcp-<id>.json` dan `webhook-secret-<id>` milik akun itu
+//! yang boleh disentuh dan setiap keraguan berarti menolak.
 
 use crate::config::{AccountsManifest, AppPaths, DEFAULT_PROFILE_ID};
 use crate::win32::instance::{is_running, SingleInstanceGuard};
@@ -53,17 +53,22 @@ fn same_folder(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }
 
-/// File token dan discovery MCP milik akun. Hanya untuk ID yang lolos `check_account`.
-fn mcp_files(config_dir: &Path, id: &str) -> [PathBuf; 2] {
+/// File token MCP, discovery MCP dan secret webhook milik akun. Hanya untuk ID yang lolos `check_account`.
+fn account_files(config_dir: &Path, id: &str) -> [PathBuf; 3] {
     let paths = AppPaths::in_dir(config_dir.to_path_buf(), id);
-    [paths.token_file, paths.discovery_file]
+    [
+        paths.token_file,
+        paths.discovery_file,
+        paths.webhook_secret_file,
+    ]
 }
 
 /// ID berbeda dapat menghasilkan nama file yang sama, misalnya token `a.json` dan
 /// discovery `token-a`.
-fn share_mcp_files(a: &str, b: &str) -> bool {
-    let names =
-        |id: &str| mcp_files(Path::new(""), id).map(|path| path.to_string_lossy().to_lowercase());
+fn share_files(a: &str, b: &str) -> bool {
+    let names = |id: &str| {
+        account_files(Path::new(""), id).map(|path| path.to_string_lossy().to_lowercase())
+    };
     let theirs = names(b);
     names(a).iter().any(|name| theirs.contains(name))
 }
@@ -84,9 +89,9 @@ fn check_account(manifest: &AccountsManifest, id: &str, current: &str) -> Result
     if manifest
         .accounts
         .iter()
-        .any(|a| a.id != id && (same_folder(&a.id, id) || share_mcp_files(&a.id, id)))
-        || share_mcp_files(DEFAULT_PROFILE_ID, id)
-        || share_mcp_files(current, id)
+        .any(|a| a.id != id && (same_folder(&a.id, id) || share_files(&a.id, id)))
+        || share_files(DEFAULT_PROFILE_ID, id)
+        || share_files(current, id)
     {
         return Err("Akun lain memakai folder atau file yang sama.".into());
     }
@@ -153,7 +158,7 @@ fn file_in_use(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Menghapus folder sesi, jika ada, lalu file MCP. Selama masih ada yang dipakai program
+/// Menghapus folder sesi, jika ada, lalu file token dan secret. Selama masih ada yang dipakai program
 /// lain, tidak ada yang dihapus.
 fn delete_data(dir: Option<&Path>, files: &[PathBuf], timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
@@ -199,8 +204,8 @@ fn still_running(name: &str) -> String {
     format!("Akun \"{name}\" masih berjalan. Klik kanan ikon WaDesk akun itu di dekat jam, pilih Keluar, lalu hapus lagi. Belum ada yang dihapus.")
 }
 
-/// Menghapus sesi dan file MCP, lalu entri akunnya. Mutex akun dipegang selama itu, supaya akun tidak dapat
-/// dibuka di tengah penghapusan. Entri hanya hilang jika semuanya sudah terhapus.
+/// Menghapus sesi, token dan secret, lalu entri akunnya. Mutex akun dipegang selama itu,
+/// supaya akun tidak dapat dibuka di tengah penghapusan. Entri hanya hilang jika semuanya sudah terhapus.
 fn remove_account(
     config_dir: &Path,
     accounts_file: &Path,
@@ -217,7 +222,7 @@ fn remove_account(
         return Err(still_running(name));
     }
     let dir = session_dir(config_dir, id)?;
-    delete_data(dir.as_deref(), &mcp_files(config_dir, id), timeout)?;
+    delete_data(dir.as_deref(), &account_files(config_dir, id), timeout)?;
     AccountsManifest::update(accounts_file, |m| m.remove(id))
         .map(|(manifest, _)| manifest)
         .map_err(|e| format!("Data akun sudah dihapus, tetapi akun masih ada di daftar: {e}"))
@@ -227,7 +232,8 @@ fn confirmation(name: &str) -> String {
     format!(
         "Hapus akun \"{name}\" dari WaDesk?\n\n\
          Sesi WhatsApp akun ini di komputer ini akan dihapus permanen dan tidak dapat dikembalikan. \
-         Untuk memakainya lagi, Anda harus menautkan ulang dengan ponsel.\n\n\
+         Untuk memakainya lagi, Anda harus menautkan ulang dengan ponsel. \
+         Token MCP dan secret webhook akun ini juga dihapus.\n\n\
          Komputer ini tetap tercantum di Perangkat tertaut pada ponsel. Keluarkan dari sana jika tidak dipakai lagi."
     )
 }
@@ -401,14 +407,23 @@ mod tests {
         let (gone, kept) = (unique("gone"), unique("kept"));
         let sandbox = Sandbox::new(&[&gone, &kept, "current"]);
         let config = sandbox.config();
-        let own = [format!("mcp-token-{gone}"), format!("mcp-{gone}.json")];
+        let own = [
+            format!("mcp-token-{gone}"),
+            format!("mcp-{gone}.json"),
+            format!("webhook-secret-{gone}"),
+        ];
         let others = [
             "mcp-token".to_string(),
             "mcp.json".to_string(),
             format!("mcp-token-{kept}"),
             format!("mcp-{kept}.json"),
             format!("mcp-token-{gone}2"),
-            format!("webhook-secret-{gone}"),
+            "webhook-secret".to_string(),
+            format!("webhook-secret-{kept}"),
+            format!("webhook-secret-{gone}2"),
+            "webhooks.json".to_string(),
+            format!("window_state_{gone}.json"),
+            "accounts.json.corrupt-0123".to_string(),
         ];
         for name in own.iter().chain(&others) {
             std::fs::write(config.join(name), name).unwrap();
@@ -443,15 +458,19 @@ mod tests {
     fn a_retry_deletes_token_files_after_the_folder_is_gone() {
         let id = unique("retry");
         let sandbox = Sandbox::new(&[&id]);
-        let [token, discovery] = mcp_files(&sandbox.config(), &id);
-        assert!(token.starts_with(&sandbox.0) && discovery.starts_with(&sandbox.0));
+        let [token, discovery, secret] = account_files(&sandbox.config(), &id);
+        for file in [&token, &discovery, &secret] {
+            assert!(file.starts_with(&sandbox.0));
+        }
         std::fs::write(&token, "token").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
         // A folder in place of the file makes deleting it fail after the session is gone.
         std::fs::create_dir(&discovery).unwrap();
         let error = sandbox.remove(&id).unwrap_err();
         assert!(error.contains("tidak terhapus seluruhnya"), "{error}");
         assert!(error.contains(&discovery.display().to_string()), "{error}");
         assert!(!sandbox.profile(&id).exists() && sandbox.listed(&id));
+        assert!(secret.is_file());
 
         std::fs::remove_dir(&discovery).unwrap();
         std::fs::write(&discovery, "{}").unwrap();
@@ -461,7 +480,28 @@ mod tests {
         assert!(discovery.is_file() && sandbox.listed(&id));
         drop(open);
         sandbox.remove(&id).unwrap();
-        assert!(!discovery.exists() && !token.exists() && !sandbox.listed(&id));
+        assert!(!discovery.exists() && !token.exists() && !secret.exists());
+        assert!(!sandbox.listed(&id));
+    }
+
+    #[test]
+    fn a_webhook_secret_in_use_stops_the_deletion_before_it_starts() {
+        let id = unique("hook");
+        let sandbox = Sandbox::new(&[&id]);
+        let files = account_files(&sandbox.config(), &id);
+        for file in &files {
+            assert!(file.starts_with(&sandbox.0));
+            std::fs::write(file, "data").unwrap();
+        }
+        let open = std::fs::File::open(&files[2]).unwrap();
+        let error = sandbox.remove(&id).unwrap_err();
+        assert!(error.contains("Belum ada yang dihapus"), "{error}");
+        assert!(error.contains(&files[2].display().to_string()), "{error}");
+        assert!(files.iter().all(|file| file.is_file()));
+        assert!(sandbox.profile(&id).is_dir() && sandbox.listed(&id));
+        drop(open);
+        sandbox.remove(&id).unwrap();
+        assert!(!files.iter().any(|file| file.exists()));
     }
 
     #[test]
@@ -630,6 +670,8 @@ mod tests {
             "di komputer ini",
             "dihapus permanen",
             "Perangkat tertaut",
+            "Token MCP",
+            "secret webhook",
         ] {
             assert!(text.contains(part), "{part}");
         }
