@@ -1,7 +1,9 @@
 use crate::config::UserPreferences;
 use crate::error::{Result, WaDeskError};
 use crate::gui::state::WindowState;
-use crate::gui::tray::{TrayIcon, WM_TRAYICON};
+use crate::gui::tray::{
+    ensure_icon, taskbar_created_message, TrayIcon, TRAY_RETRY_TIMER, WM_TRAYICON,
+};
 use crate::webview::controller::WebViewHost;
 use crate::win32::dwm::set_dark_titlebar;
 use crate::win32::qos::set_eco_qos;
@@ -761,6 +763,14 @@ unsafe extern "system" fn wnd_proc(
         }
         windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == 501 => {
             check_cache_schedule(hwnd);
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
+            ensure_icon(hwnd);
+            LRESULT(0)
+        }
+        _ if msg == taskbar_created_message() => {
+            ensure_icon(hwnd);
             LRESULT(0)
         }
         WM_ACTIVATE => {
