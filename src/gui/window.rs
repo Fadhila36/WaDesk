@@ -11,18 +11,18 @@ use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_SYSKEYDOWN,
-    WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, IsWindowVisible, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE,
+    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SETICON, WM_SIZE, WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 static CACHE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -151,6 +151,24 @@ fn host_shortcut(vk: usize, ctrl: bool, shift: bool, alt: bool) -> Option<Shortc
     }
 }
 
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Memindahkan fokus keyboard dari jendela induk ke halaman. Selama menu tray terbuka
+/// fokus tetap di jendela induk, supaya menu dapat dipakai dengan keyboard.
+fn focus_page(hwnd: HWND) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    };
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if ptr == 0 || MENU_OPEN.load(Ordering::SeqCst) || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let controller = (*(ptr as *const ICoreWebView2Controller)).clone();
+        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+}
+
 pub fn minimize_to_tray(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
@@ -269,6 +287,10 @@ impl AppWindow {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             set_eco_qos(false);
             self.is_visible.store(true, Ordering::SeqCst);
+            // The window can already be active, and then no WM_SETFOCUS follows.
+            if GetFocus() == self.hwnd {
+                focus_page(self.hwnd);
+            }
         }
     }
 
@@ -566,6 +588,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    MENU_OPEN.store(true, Ordering::SeqCst);
     let _ = SetForegroundWindow(hwnd);
 
     let cmd = TrackPopupMenu(
@@ -578,6 +601,10 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
+    MENU_OPEN.store(false, Ordering::SeqCst);
+    if GetFocus() == hwnd {
+        focus_page(hwnd);
+    }
 
     if matches!(cmd.0, 2003 | 2008 | 2010 | 2011 | 2015) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -751,6 +778,11 @@ unsafe extern "system" fn wnd_proc(
                     "window.wadeskOnWindowFocus && window.wadeskOnWindowFocus();",
                 );
             }
+            // The default handler gives this window the keyboard focus; WM_SETFOCUS passes it on.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            focus_page(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
