@@ -308,7 +308,7 @@ begin
     Result := AnswerTicks >= AnswerTicksRequired;
     if not Result then
       Log('Ignored a delete answer given too soon after the question opened.');
-    Note := 'Pilihan hapus tadi diabaikan karena diklik terlalu cepat. Silakan pilih lagi.' + NL + NL;
+    Note := 'Pilihan hapus tadi belum diterima. Tunggu beberapa detik, lalu pilih lagi.' + NL + NL;
   until Result;
 end;
 

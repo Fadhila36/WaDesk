@@ -11,6 +11,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const NAME: &str = "WaDeskUninstallTest";
+// Cleanup deletes by this name, so it must never be the real one.
+const _: () = assert!(!NAME.eq_ignore_ascii_case("WaDesk"));
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -72,19 +74,31 @@ impl Variant {
         assert_eq!(code, Some(0), "uninstall failed:\n{log}");
         assert!(!self.exe().exists(), "the app was left behind:\n{log}");
     }
+
+    /// Only touches the variant's own Run value and folder. When the uninstaller
+    /// fails, the folder is kept so that the next run can try again.
+    fn remove(&self) -> Result<(), String> {
+        reg(&["delete", RUN_KEY, "/v", NAME, "/f"]);
+        if self.app.join("unins000.exe").is_file() {
+            let (code, log) = self.uninstall()?;
+            if code != Some(0) {
+                return Err(format!("uninstall failed with {code:?}:\n{log}"));
+            }
+        }
+        match std::fs::remove_dir_all(&self.root) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("cannot remove {}: {error}", self.root.display()))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl Drop for Variant {
     fn drop(&mut self) {
-        if self.app.join("unins000.exe").is_file() {
-            // Panicking here could abort the process and hide the real failure.
-            if let Err(error) = self.uninstall() {
-                eprintln!("cleanup: {error}");
-            }
-        }
-        reg(&["delete", RUN_KEY, "/v", NAME, "/f"]);
-        if let Err(error) = std::fs::remove_dir_all(&self.root) {
-            eprintln!("cleanup: cannot remove {}: {error}", self.root.display());
+        // Panicking here could abort the process and hide the real failure.
+        if let Err(error) = self.remove() {
+            eprintln!("cleanup: {error}");
         }
     }
 }
@@ -120,12 +134,15 @@ fn compile() -> Variant {
     );
 
     let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(NAME);
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).unwrap();
     let variant = Variant {
         app: root.join("app"),
         root: root.clone(),
     };
+    // A killed run skips Drop and leaves its variant installed.
+    variant
+        .remove()
+        .expect("cannot remove the leftovers of an earlier run");
+    std::fs::create_dir_all(&root).unwrap();
     let preprocessed = root.join("preprocessed.iss");
     // Any long-running console program works as a stand-in for wadesk.exe.
     let stub = Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\PING.EXE");
