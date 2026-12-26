@@ -1,6 +1,10 @@
 #![cfg(windows)]
 
 use wadesk::gui::state::WindowState;
+use wadesk::gui::window::{AppWindow, WindowConfig};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, IsWindow, IsWindowVisible, PeekMessageW, MSG, PM_NOREMOVE, WM_QUIT,
+};
 
 #[test]
 fn test_window_state_default() {
@@ -43,4 +47,27 @@ fn shortcuts_are_not_registered_system_wide() {
     assert!(!source.contains("RegisterHotKey"));
     // The page posts this message for Ctrl+M; the host must handle it.
     assert!(include_str!("../src/webview/controller.rs").contains("Some(\"minimize_to_tray\")"));
+}
+
+// Startup failures drop the window and then show a dialog on the same thread.
+#[test]
+#[ignore = "requires an interactive Windows desktop"]
+fn dropped_window_is_hidden_without_posting_quit() {
+    let config = WindowConfig {
+        profile_id: "test".into(),
+        title: "WaDesk test".into(),
+        width: 400,
+        height: 300,
+    };
+    let window = AppWindow::create(config, &WindowState::default()).unwrap();
+    let hwnd = window.hwnd;
+    unsafe {
+        assert!(IsWindowVisible(hwnd).as_bool());
+        drop(window);
+        let exists = IsWindow(hwnd).as_bool();
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let quit = PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_NOREMOVE).as_bool();
+        let _ = DestroyWindow(hwnd);
+        assert_eq!((exists, visible, quit), (true, false, false));
+    }
 }

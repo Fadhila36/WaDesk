@@ -11,6 +11,10 @@ pub enum WaDeskError {
     #[error("WebView2 error: {0}")]
     WebView2(String),
 
+    #[cfg(windows)]
+    #[error(transparent)]
+    WebView2Startup(#[from] crate::webview::startup::StartupFailure),
+
     #[error("Configuration error: {0}")]
     Config(String),
 

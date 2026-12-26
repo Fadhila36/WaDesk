@@ -224,6 +224,7 @@ Session storage, authentication credentials, and local settings are stored local
 %APPDATA%\WaDesk\mcp.json                  # Loopback server discovery endpoint, bearer token, and webhook secret
 %APPDATA%\WaDesk\mcp-token                 # DPAPI-encrypted API bearer token
 %APPDATA%\WaDesk\webhook-secret            # DPAPI-encrypted webhook secret
+%APPDATA%\WaDesk\startup-errors.log        # Technical details of failed starts (max 64 KB)
 ```
 
 If `accounts.json` is damaged, WaDesk leaves it unchanged, saves a copy as `accounts.json.corrupt-<hash>`, and refuses account changes until the file is repaired or removed.

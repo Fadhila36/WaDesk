@@ -397,6 +397,11 @@ impl AppWindow {
 
 impl Drop for AppWindow {
     fn drop(&mut self) {
+        // Jendela tetap ada sampai proses berakhir; jangan biarkan kosong di belakang dialog
+        // kegagalan. DestroyWindow akan mengirim WM_QUIT dan langsung menutup dialog itu.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         crate::gui::updater::execute_pending_install_on_exit();
         unsafe {
             let ctrl_ptr = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);

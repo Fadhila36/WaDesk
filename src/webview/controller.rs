@@ -1,6 +1,7 @@
 use crate::config::AccountsManifest;
 use crate::error::{Result, WaDeskError};
 use crate::webview::bridge::RpcCoordinator;
+use crate::webview::startup::{Stage, StartupFailure};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -84,9 +85,7 @@ pub fn ensure_webview2_installed() -> Result<()> {
         }
     }
 
-    Err(WaDeskError::WebView2(
-        "Microsoft Edge WebView2 Runtime is not installed".to_string(),
-    ))
+    Err(StartupFailure::runtime_missing().into())
 }
 
 fn accounts_file() -> std::path::PathBuf {
@@ -132,11 +131,19 @@ pub struct WebViewHost {
 
 impl WebViewHost {
     pub fn create(hwnd: HWND, user_data_dir: &Path, profile_id: &str) -> Result<Self> {
+        let controller = Self::create_controller(hwnd, user_data_dir)?;
+        let host = Self::attach(controller, hwnd, profile_id)?;
+
+        // 5. Muat WhatsApp Web
+        host.navigate(crate::config::APP_URL)?;
+
+        Ok(host)
+    }
+
+    /// Hanya environment dan controller; tidak memuat halaman apa pun.
+    pub fn create_controller(hwnd: HWND, user_data_dir: &Path) -> Result<ICoreWebView2Controller> {
         // 1. Verifikasi WebView2 terpasang
         ensure_webview2_installed()?;
-
-        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
-        let coordinator = RpcCoordinator::new();
 
         // Limit the browser's ordinary disk cache per profile; site storage is separate.
         let env_options: ICoreWebView2EnvironmentOptions =
@@ -144,7 +151,7 @@ impl WebViewHost {
         unsafe {
             env_options
                 .SetAdditionalBrowserArguments(w!("--disk-cache-size=104857600"))
-                .map_err(|e| WaDeskError::WebView2(format!("Cache configuration failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Options, e))?;
         }
 
         let data_dir_str = user_data_dir.to_string_lossy().to_string();
@@ -174,11 +181,11 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Environment creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Environment, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Environment result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Environment, e))?
         };
 
         let controller = {
@@ -198,12 +205,23 @@ impl WebViewHost {
                     Ok(())
                 }),
             )
-            .map_err(|e| WaDeskError::WebView2(format!("Controller creation failed: {}", e)))?;
+            .map_err(|e| StartupFailure::new(Stage::Controller, e))?;
 
             rx.recv()
                 .map_err(|_| WaDeskError::WebView2("Channel receive failed".into()))?
-                .map_err(|e| WaDeskError::WebView2(format!("Controller result failed: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::Controller, e))?
         };
+        Ok(controller)
+    }
+
+    /// Pasang event handler dan skrip pada controller; tidak memuat halaman apa pun.
+    pub fn attach(
+        controller: ICoreWebView2Controller,
+        hwnd: HWND,
+        profile_id: &str,
+    ) -> Result<Self> {
+        let (ui_tx, _ui_rx) = mpsc::unbounded_channel();
+        let coordinator = RpcCoordinator::new();
 
         unsafe {
             let mut bounds = windows::Win32::Foundation::RECT::default();
@@ -215,7 +233,7 @@ impl WebViewHost {
         let webview = unsafe {
             controller
                 .CoreWebView2()
-                .map_err(|e| WaDeskError::WebView2(format!("Failed to get CoreWebView2: {}", e)))?
+                .map_err(|e| StartupFailure::new(Stage::WebView, e))?
         };
 
         // 2. Keep WhatsApp popups attached to their opener and WebView2 profile.
@@ -253,7 +271,7 @@ impl WebViewHost {
         unsafe {
             webview
                 .add_NewWindowRequested(&new_window_handler, &mut new_window_token)
-                .map_err(|e| WaDeskError::WebView2(format!("Popup handler failed: {e}")))?;
+                .map_err(|e| StartupFailure::new(Stage::Popup, e))?;
         }
 
         // Leave camera, microphone and notification prompts to WebView2.
@@ -484,8 +502,12 @@ impl WebViewHost {
             Ok(())
         }));
         let mut msg_token = windows::Win32::System::WinRT::EventRegistrationToken::default();
+        // Tanpa handler ini preferensi privasi, notifikasi, dan balasan MCP mati tanpa pesan,
+        // jadi kegagalannya menghentikan startup.
         unsafe {
-            let _ = webview.add_WebMessageReceived(&msg_handler, &mut msg_token);
+            webview
+                .add_WebMessageReceived(&msg_handler, &mut msg_token)
+                .map_err(|e| StartupFailure::new(Stage::Messages, e))?;
         }
 
         let host = Self {
@@ -501,9 +523,6 @@ impl WebViewHost {
             host.add_init_script(script)?;
         }
 
-        // 5. Muat WhatsApp Web
-        host.navigate(crate::config::APP_URL)?;
-
         Ok(host)
     }
 
@@ -512,7 +531,7 @@ impl WebViewHost {
         unsafe {
             self.webview
                 .Navigate(PCWSTR(wide.as_ptr()))
-                .map_err(|e| WaDeskError::WebView2(format!("Navigate failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Navigation, e))?;
         }
         Ok(())
     }
@@ -532,7 +551,7 @@ impl WebViewHost {
         unsafe {
             self.webview
                 .AddScriptToExecuteOnDocumentCreated(PCWSTR(wide.as_ptr()), None)
-                .map_err(|e| WaDeskError::WebView2(format!("AddScript failed: {}", e)))?;
+                .map_err(|e| StartupFailure::new(Stage::Scripts, e))?;
         }
         Ok(())
     }
