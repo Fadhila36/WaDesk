@@ -15,7 +15,7 @@ use wadesk::gui::state::WindowState;
 use wadesk::gui::tray::{taskbar_created_message, TRAY_ID, WM_TRAYICON};
 use wadesk::gui::window::{minimize_to_tray, AppWindow, WindowConfig};
 use wadesk::win32::instance::{
-    instance_windows, launch, InstanceWindow, Launch, SingleInstanceGuard,
+    instance_windows, launch, show_message, InstanceWindow, Launch, SingleInstanceGuard,
 };
 use wadesk::win32::shutdown::{close_all_instances, Blocked};
 use windows::core::{w, PCWSTR};
@@ -74,12 +74,23 @@ fn instance_process() {
     let [profile, title, mode] = spec.split('|').collect::<Vec<_>>()[..] else {
         panic!("{spec}");
     };
+    // Released when the process ends, as in the program.
+    let _running = (mode == "exiting").then(|| SingleInstanceGuard::acquire(profile).unwrap());
     let window = create(profile, title, true);
     if mode == "legacy" {
         // Versions before the window mark did not have this property.
         unsafe { RemovePropW(window.hwnd, w!("WaDesk.Profile")).unwrap() };
     }
+    if mode == "failed" {
+        drop(window);
+        unsafe { MessageBoxW(None, w!("Gagal"), w!("WaDesk"), MB_OK) };
+        return;
+    }
     minimize_to_tray(window.hwnd);
+    if mode == "exiting" {
+        std::thread::sleep(Duration::from_secs(2));
+        return;
+    }
     if mode == "stuck" {
         std::thread::sleep(Duration::from_secs(16));
     }
@@ -146,7 +157,7 @@ fn a_second_launch_shows_the_right_account_and_keeps_it_maximized() {
         let _running = SingleInstanceGuard::acquire(id).unwrap();
         match launch(id, title, Duration::from_millis(300)).unwrap() {
             Launch::Shown => true,
-            Launch::NotFound => false,
+            Launch::NotShown => false,
             Launch::Primary(_) => panic!("{id} was started twice"),
         }
     };
@@ -167,6 +178,76 @@ fn a_second_launch_shows_the_right_account_and_keeps_it_maximized() {
     for child in [&mut a, &mut b, &mut old] {
         assert!(child.try_wait().unwrap().is_some_and(|s| s.success()));
     }
+}
+
+#[test]
+fn the_window_of_a_failed_start_is_never_shown_again() {
+    if !on_separate_desktop("the_window_of_a_failed_start_is_never_shown_again") {
+        return;
+    }
+    let id = unique_name();
+    let mut running = start(&id, "WaDesk - Kantor", "current");
+    wait_for_windows(&[&running]);
+    // It started last, so it is the first window a search finds.
+    let mut failed = start(&id, "WaDesk - Kantor", "failed");
+    let windows = wait_for_windows(&[&running, &failed]);
+    let [running_window, failed_window] = [windows[0].hwnd, windows[1].hwnd];
+    let _running = SingleInstanceGuard::acquire(&id).unwrap();
+    for title in ["WaDesk - Kantor", "WaDesk - Baru"] {
+        let shown = launch(&id, title, Duration::from_millis(300)).unwrap();
+        assert!(matches!(shown, Launch::Shown));
+    }
+    unsafe {
+        assert!(IsWindowVisible(running_window).as_bool());
+        assert!(!IsWindowVisible(failed_window).as_bool());
+        // Also when it was found just before it was dropped.
+        let answer = SendMessageW(failed_window, show_message(), WPARAM(0), LPARAM(0));
+        assert_eq!(answer.0, 0);
+        assert!(!IsWindowVisible(failed_window).as_bool());
+    }
+    // An update closes the message of the failed start as well.
+    assert_eq!(
+        close_all_instances(Duration::from_secs(20), || false),
+        Ok(())
+    );
+    for child in [&mut running, &mut failed] {
+        assert!(child.wait().unwrap().success());
+    }
+}
+
+#[test]
+fn a_launch_waits_for_an_instance_that_is_exiting() {
+    if !on_separate_desktop("a_launch_waits_for_an_instance_that_is_exiting") {
+        return;
+    }
+    let id = unique_name();
+    let mut exiting = start(&id, "WaDesk", "exiting");
+    wait_for_windows(&[&exiting]);
+    let launched = launch(&id, "WaDesk", Duration::from_secs(5)).unwrap();
+    assert!(matches!(launched, Launch::Primary(_)), "nothing opened");
+    assert!(exiting.wait().unwrap().success());
+}
+
+#[test]
+fn a_launch_gives_up_on_a_window_that_never_answers() {
+    if !on_separate_desktop("a_launch_gives_up_on_a_window_that_never_answers") {
+        return;
+    }
+    let id = unique_name();
+    let mut stuck = start(&id, "WaDesk", "stuck");
+    wait_for_windows(&[&stuck]);
+    let _running = SingleInstanceGuard::acquire(&id).unwrap();
+    let started = Instant::now();
+    let launched = launch(&id, "WaDesk", Duration::from_secs(4)).unwrap();
+    let waited = started.elapsed();
+    let _ = stuck.kill();
+    let _ = stuck.wait();
+    assert!(matches!(launched, Launch::NotShown));
+    // A busy computer can add some seconds, but waiting for the window would take far longer.
+    assert!(
+        waited >= Duration::from_secs(4) && waited < Duration::from_secs(10),
+        "{waited:?}"
+    );
 }
 
 #[test]

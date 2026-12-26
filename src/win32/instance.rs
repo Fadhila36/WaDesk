@@ -9,12 +9,15 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, EnumWindows, GetClassNameW, GetPropW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, RegisterWindowMessageW, SendMessageTimeoutW,
-    SetForegroundWindow, SetPropW, ShowWindow, SMTO_ABORTIFHUNG, SW_RESTORE, SW_SHOW,
+    GetWindowThreadProcessId, IsIconic, RegisterWindowMessageW, RemovePropW, SendMessageTimeoutW,
+    SetForegroundWindow, SetPropW, SetWindowTextW, ShowWindow, SMTO_ABORTIFHUNG, SW_RESTORE,
+    SW_SHOW,
 };
 
 pub const WINDOW_CLASS: PCWSTR = w!("WaDeskWindowClass");
 const PROFILE_PROP: PCWSTR = w!("WaDesk.Profile");
+/// Judul akun selalu diawali "WaDesk - ", jadi awalan ini tidak pernah cocok dengan akun.
+const RETIRED_PREFIX: &str = "Berhenti: ";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -45,7 +48,8 @@ pub fn is_running(profile_id: &str) -> bool {
     mutex_exists(&instance_mutex(profile_id))
 }
 
-/// Dikirim ke instance yang sudah berjalan agar menampilkan jendelanya sendiri.
+/// Dikirim ke instance yang sudah berjalan agar menampilkan jendelanya sendiri. Jawabannya
+/// bukan nol jika jendela itu ditampilkan.
 pub fn show_message() -> u32 {
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("WaDesk.ShowWindow")) })
@@ -69,7 +73,25 @@ pub fn mark_window(hwnd: HWND, profile_id: &str) -> Result<()> {
     .map_err(|e| WaDeskError::Win32(format!("SetPropW failed: {e}")))
 }
 
-/// Jendela utama satu instance WaDesk. `tag` nol pada versi lama yang belum menandai jendelanya.
+pub fn is_marked(hwnd: HWND) -> bool {
+    unsafe { !GetPropW(hwnd, PROFILE_PROP).is_invalid() }
+}
+
+/// Jendela ini tidak lagi mewakili akunnya, tetapi baru hilang saat prosesnya berakhir. Setelah
+/// gagal dimulai, proses itu masih menampilkan dialog, dan akunnya dapat dibuka oleh proses lain.
+pub fn retire_window(hwnd: HWND) {
+    let mut title = [0u16; 512];
+    unsafe {
+        let _ = RemovePropW(hwnd, PROFILE_PROP);
+        let len = GetWindowTextW(hwnd, &mut title) as usize;
+        let title = String::from_utf16_lossy(&title[..len]);
+        let title = wide(&format!("{RETIRED_PREFIX}{title}"));
+        let _ = SetWindowTextW(hwnd, PCWSTR(title.as_ptr()));
+    }
+}
+
+/// Jendela utama satu instance WaDesk. `tag` nol pada versi lama yang belum menandai jendelanya,
+/// dan setelah `retire_window`.
 #[derive(Debug, Clone)]
 pub struct InstanceWindow {
     pub hwnd: HWND,
@@ -117,7 +139,9 @@ fn find_window<'a>(
     if let Some(window) = windows.iter().find(|w| w.tag == tag) {
         return Some(window);
     }
-    let mut unmarked = windows.iter().filter(|w| w.tag == 0 && w.title == title);
+    let mut unmarked = windows
+        .iter()
+        .filter(|w| w.tag == 0 && w.title == title && !w.title.starts_with(RETIRED_PREFIX));
     let window = unmarked.next()?;
     unmarked.next().is_none().then_some(window)
 }
@@ -135,24 +159,30 @@ pub fn show_window(hwnd: HWND) {
     }
 }
 
-fn activate(window: &InstanceWindow) {
+/// Menghasilkan `false` jika jendela tidak menjawab dalam `timeout` atau sudah tidak dipakai.
+fn activate(window: &InstanceWindow, timeout: Duration) -> bool {
     unsafe {
         let _ = AllowSetForegroundWindow(window.process_id);
         if window.tag != 0 {
-            let _ = SendMessageTimeoutW(
+            let mut shown = 0;
+            let answered = SendMessageTimeoutW(
                 window.hwnd,
                 show_message(),
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_ABORTIFHUNG,
-                3000,
-                None,
+                timeout.as_millis() as u32,
+                Some(&mut shown),
             );
+            if answered.0 == 0 || shown == 0 {
+                return false;
+            }
         } else {
             show_window(window.hwnd);
         }
         let _ = SetForegroundWindow(window.hwnd);
     }
+    true
 }
 
 pub struct SingleInstanceGuard {
@@ -192,8 +222,8 @@ pub enum Launch {
     Primary(SingleInstanceGuard),
     /// Akun sudah berjalan dan jendelanya ditampilkan.
     Shown,
-    /// Akun masih berjalan, tetapi jendelanya tidak ditemukan.
-    NotFound,
+    /// Akun masih berjalan, tetapi jendelanya tidak ditemukan atau tidak menjawab.
+    NotShown,
 }
 
 /// Menjadi instance utama akun ini, atau menampilkan jendela instance yang sudah ada. Instance
@@ -202,17 +232,21 @@ pub enum Launch {
 pub fn launch(profile_id: &str, window_title: &str, timeout: Duration) -> Result<Launch> {
     let deadline = Instant::now() + timeout;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let guard = SingleInstanceGuard::acquire(profile_id)?;
         if guard.is_primary() {
             return Ok(Launch::Primary(guard));
         }
         drop(guard);
         if let Some(window) = find_window(&instance_windows(), profile_id, window_title) {
-            activate(window);
-            return Ok(Launch::Shown);
+            // An exiting instance no longer answers, and its mutex is free soon after.
+            let wait = remaining.clamp(Duration::from_millis(100), Duration::from_secs(3));
+            if activate(window, wait) {
+                return Ok(Launch::Shown);
+            }
         }
-        if Instant::now() >= deadline {
-            return Ok(Launch::NotFound);
+        if remaining.is_zero() {
+            return Ok(Launch::NotShown);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -269,5 +303,15 @@ mod tests {
         assert_eq!(find(&old, "work", "WaDesk - Kantor"), Some(3));
         assert_eq!(find(&old, "work", "WaDesk - Baru"), None);
         assert_eq!(find(&old, "work", "WaDesk - Sama"), None);
+
+        // Windows left behind by a failed start are no longer anyone's, whatever is asked for.
+        let retired = format!("{RETIRED_PREFIX}WaDesk - Kantor");
+        let windows = [
+            window(6, None, &retired),
+            window(7, None, "WaDesk - Kantor"),
+        ];
+        assert_eq!(find(&windows, "work", "WaDesk - Kantor"), Some(7));
+        assert_eq!(find(&windows[..1], "work", "WaDesk - Kantor"), None);
+        assert_eq!(find(&windows[..1], "work", &retired), None);
     }
 }

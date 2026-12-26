@@ -131,7 +131,7 @@ mod windows_app {
         let Launch::Primary(guard) = launched else {
             if !start_minimized {
                 show_info(&format!(
-                    "Akun \"{}\" sudah berjalan, tetapi jendelanya tidak ditemukan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi.",
+                    "Akun \"{}\" sudah berjalan, tetapi jendelanya tidak dapat ditampilkan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi.",
                     account.name
                 ));
             }

@@ -6,7 +6,9 @@ use crate::gui::tray::{
 };
 use crate::webview::controller::WebViewHost;
 use crate::win32::dwm::set_dark_titlebar;
-use crate::win32::instance::{mark_window, show_message, show_window, WINDOW_CLASS};
+use crate::win32::instance::{
+    is_marked, mark_window, retire_window, show_message, show_window, WINDOW_CLASS,
+};
 use crate::win32::qos::set_eco_qos;
 use crate::win32::shutdown::close_for_update_message;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -399,6 +401,8 @@ impl Drop for AppWindow {
     fn drop(&mut self) {
         // Jendela tetap ada sampai proses berakhir; jangan biarkan kosong di belakang dialog
         // kegagalan. DestroyWindow akan mengirim WM_QUIT dan langsung menutup dialog itu.
+        // Penandanya dilepas dahulu supaya WaDesk yang dibuka lagi tidak menampilkan jendela ini.
+        retire_window(self.hwnd);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -845,8 +849,12 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ if msg == show_message() => {
-            restore_from_tray(hwnd);
-            LRESULT(0)
+            // The sender may have found this window just before it was retired.
+            let shown = is_marked(hwnd);
+            if shown {
+                restore_from_tray(hwnd);
+            }
+            LRESULT(shown as isize)
         }
         _ if msg == close_for_update_message() => {
             // The update is already being installed; this instance must not start another one.
