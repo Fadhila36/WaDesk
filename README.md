@@ -83,24 +83,38 @@ File content structure:
 
 #### Claude Desktop (`claude_desktop_config.json`)
 
-Add the following entry to `%APPDATA%\Claude\claude_desktop_config.json`:
+Claude Desktop starts the servers in this file as local commands, so it needs a bridge to reach WaDesk over HTTP. Its custom connectors cannot be used instead: they [connect from Anthropic's cloud](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp), which cannot reach `127.0.0.1`.
 
-```json
-{
-  "mcpServers": {
-    "wadesk": {
-      "command": "curl",
-      "args": [
-        "-s",
-        "-X", "POST",
-        "http://127.0.0.1:5987/mcp",
-        "-H", "Content-Type: application/json",
-        "-H", "Authorization: Bearer <TOKEN_FROM_MCP_JSON>"
-      ]
-    }
-  }
-}
-```
+This setup uses [`mcp-remote`](https://github.com/punkpeye/mcp-remote), a third-party package that is not part of WaDesk and will handle your token. It requires [Node.js](https://nodejs.org/) 18 or newer; `npx` downloads the package on first use.
+
+1. Start WaDesk, then open `%APPDATA%\WaDesk\mcp.json` and note `url` and `token`. The port differs from 5987 if that one was in use.
+2. Add this entry to `%APPDATA%\Claude\claude_desktop_config.json`, with your own values:
+
+   ```json
+   {
+     "mcpServers": {
+       "wadesk": {
+         "command": "npx",
+         "args": [
+           "-y",
+           "mcp-remote@0.19.1",
+           "http://127.0.0.1:5987/mcp",
+           "--transport", "http-only",
+           "--no-oauth",
+           "--header", "Authorization:${AUTH_HEADER}"
+         ],
+         "env": {
+           "AUTH_HEADER": "Bearer <TOKEN_FROM_MCP_JSON>"
+         }
+       }
+     }
+   }
+   ```
+
+   Keep `Authorization:${AUTH_HEADER}` exactly as written, without a space. Claude Desktop on Windows does not handle spaces in `args` correctly.
+3. Quit Claude Desktop completely and start it again.
+
+The configuration file now contains your API token, so do not share it.
 
 #### Antigravity, Cursor, and Other MCP Clients
 
@@ -169,6 +183,12 @@ WaDesk posts a `message.incoming` event to each URL in `%APPDATA%\WaDesk\webhook
 Each request carries `X-Wadesk-Profile` and `X-Wadesk-Secret`. Compare the latter with `webhook_secret` from the profile's `mcp.json` (`mcp-<id>.json` for additional profiles). Every profile has its own persistent secret, which is separate from the API token.
 
 Redirects are not followed, so configure the final URL.
+
+`time` is when WaDesk detected the message, in UTC, such as `2026-12-26T05:17:58Z`.
+
+Answer with a 2xx status within 5 seconds. After a timeout, a connection failure, or a 408, 425, 429, or 5xx status, WaDesk retries up to four times over about 80 seconds. Other statuses are not retried. Each URL has its own queue of up to 100 events, which is lost when WaDesk exits. A retry sends an identical body, so a receiver can ignore a body it has already processed.
+
+Detection compares unread counts in the visible part of the chat list, so treat events as best effort. For chats that share a name, WaDesk may skip a message rather than report one twice.
 
 Earlier versions sent the API token as `X-Wadesk-Secret`. Update receivers that checked for it.
 
