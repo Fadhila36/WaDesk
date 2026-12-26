@@ -1,5 +1,7 @@
+use crate::win32::shutdown::Blocked;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -10,7 +12,10 @@ use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    MESSAGEBOX_STYLE, SW_SHOWNORMAL,
+};
 
 pub const GITHUB_REPO: &str = "Fadhila36/WaDesk";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -19,6 +24,8 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 static READY_UPDATE: Mutex<Option<(UpdateInfo, PathBuf)>> = Mutex::new(None);
 
 static PENDING_INSTALL_ON_EXIT: Mutex<Option<String>> = Mutex::new(None);
+/// Akun yang dijalankan proses ini, untuk dibuka kembali setelah pembaruan
+static PROFILE: Mutex<Option<String>> = Mutex::new(None);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_PROGRESS: Mutex<Option<u64>> = Mutex::new(None);
 static ACTIVE_INFO: Mutex<Option<UpdateInfo>> = Mutex::new(None);
@@ -135,6 +142,14 @@ pub fn execute_pending_install_on_exit() {
     }
 }
 
+pub fn set_profile(profile_id: &str) {
+    *PROFILE.lock().unwrap() = Some(profile_id.to_owned());
+}
+
+pub fn cancel_scheduled_install() {
+    PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
+}
+
 /// Menunda pemberitahuan pembaruan selama 24 jam
 pub fn snooze_update() {
     PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
@@ -142,13 +157,17 @@ pub fn snooze_update() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    crate::gui::window::update_preferences(|p| p.snooze_24h(now));
+    if let Err(err) = crate::gui::window::update_preferences(|p| p.snooze_24h(now)) {
+        eprintln!("Preferences: {err}");
+    }
 }
 
 /// Melewati notifikasi pembaruan untuk versi tertentu
 pub fn skip_update(version: &str) {
     PENDING_INSTALL_ON_EXIT.lock().unwrap().take();
-    crate::gui::window::update_preferences(|p| p.skip_version(version));
+    if let Err(err) = crate::gui::window::update_preferences(|p| p.skip_version(version)) {
+        eprintln!("Preferences: {err}");
+    }
 }
 
 /// Membandingkan semver: mengembalikan true jika `latest` > `current`.
@@ -356,6 +375,10 @@ pub fn open_release() {
 }
 
 fn launch_ready(version: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !crate::win32::shutdown::update_in_progress(),
+        "Pembaruan sedang dipasang oleh akun WaDesk lain."
+    );
     let (info, path) = ready(version)
         .ok_or_else(|| anyhow::anyhow!("Pemasang tidak tersedia. Periksa pembaruan lagi."))?;
     if !info
@@ -379,59 +402,219 @@ fn launch_ready(version: &str) -> anyhow::Result<()> {
             &serde_json::json!({"version":version,"status":"installing","log":log}),
         )?,
     )?;
+    let job = UpdateJob {
+        pid: std::process::id(),
+        installer: path,
+        exe,
+        log,
+        state,
+        version: version.to_owned(),
+        profile: PROFILE
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_PROFILE_ID.to_owned()),
+    };
     use std::os::windows::process::CommandExt;
     std::process::Command::new(worker)
-        .arg("--apply-update")
-        .arg(std::process::id().to_string())
-        .arg(&path)
-        .arg(&exe)
-        .arg(&log)
-        .arg(&state)
+        .args(job.to_args())
         .creation_flags(0x08000000)
         .spawn()?;
     READY_UPDATE.lock().unwrap().take();
     Ok(())
 }
 
+const APPLY_UPDATE: &str = "--apply-update";
+
+/// Tugas proses pemasang. Proses itu selalu salinan dari versi yang membuat argumennya.
+#[derive(Debug, Clone, PartialEq)]
+struct UpdateJob {
+    pid: u32,
+    installer: PathBuf,
+    exe: PathBuf,
+    log: PathBuf,
+    state: PathBuf,
+    version: String,
+    profile: String,
+}
+
+impl UpdateJob {
+    fn to_args(&self) -> Vec<OsString> {
+        vec![
+            APPLY_UPDATE.into(),
+            self.pid.to_string().into(),
+            self.installer.clone().into(),
+            self.exe.clone().into(),
+            self.log.clone().into(),
+            self.state.clone().into(),
+            self.version.clone().into(),
+            self.profile.clone().into(),
+        ]
+    }
+
+    /// `None` jika ini bukan proses pemasang. `args` tidak termasuk nama program.
+    fn from_args(args: &[OsString]) -> anyhow::Result<Option<Self>> {
+        if args.first().is_none_or(|a| a != APPLY_UPDATE) {
+            return Ok(None);
+        }
+        let [_, pid, installer, exe, log, state, version, profile] = args else {
+            anyhow::bail!("Invalid updater arguments");
+        };
+        Ok(Some(Self {
+            pid: pid.to_string_lossy().parse()?,
+            installer: installer.into(),
+            exe: exe.into(),
+            log: log.into(),
+            state: state.into(),
+            version: version.to_string_lossy().into_owned(),
+            profile: profile.to_string_lossy().into_owned(),
+        }))
+    }
+}
+
+/// Memasang hanya jika semua instance sudah tertutup, lalu selalu membuka WaDesk kembali.
+/// File status hanya untuk pemberitahuan, jadi kehilangannya tidak menghentikan apa pun.
+/// Menghasilkan jendela yang tidak mau tertutup, jika ada.
+fn apply_update(
+    job: &UpdateJob,
+    close: impl FnOnce() -> Result<(), Blocked>,
+    install: impl FnOnce() -> std::io::Result<std::process::ExitStatus>,
+    relaunch: impl FnOnce() -> std::io::Result<()>,
+) -> anyhow::Result<Option<Blocked>> {
+    let blocked = close().err();
+    let (status, code) = if blocked.is_some() {
+        ("blocked", None)
+    } else {
+        match install() {
+            Ok(status) if status.success() => ("finished", status.code()),
+            Ok(status) => ("failed", status.code()),
+            Err(_) => ("failed", None),
+        }
+    };
+    let state = serde_json::json!({
+        "version": job.version, "status": status, "log": job.log, "exitCode": code,
+    });
+    if let Err(err) = std::fs::write(&job.state, state.to_string()) {
+        eprintln!("Update status: {err}");
+    }
+    relaunch()?;
+    Ok(blocked)
+}
+
+/// Windows menolak akses tulis ke program yang sedang berjalan. Ini juga menemukan instance
+/// tanpa jendela atau di sesi pengguna lain. Tanpa izin tulis, keadaannya tidak diketahui.
+fn exe_in_use(exe: &Path) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(exe)
+        .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+fn wait_for_exit(pid: u32, timeout: Duration) -> bool {
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return true;
+        };
+        let result = WaitForSingleObject(process, timeout.as_millis() as u32);
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+        result.0 == 0
+    }
+}
+
+fn blocked_message(blocked: &Blocked) -> String {
+    let list = |heading: &str, titles: &[String]| {
+        if titles.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{heading}:\n{}", titles.join("\n"))
+        }
+    };
+    let running = list("Masih berjalan", &blocked.running);
+    let closed = list(
+        "Sudah ditutup dan perlu Anda buka lagi sendiri",
+        &blocked.closed,
+    );
+    format!("Pembaruan belum dipasang karena masih ada WaDesk yang belum tertutup.{running}{closed}\n\nUntuk mencoba lagi, klik kanan setiap ikon WaDesk di dekat jam, pilih Keluar, lalu pasang pembaruan lagi.")
+}
+
+/// Pesan dari proses pemasang. Tertutup sendiri saat proses itu selesai.
+fn worker_message(text: &str, style: MESSAGEBOX_STYLE) {
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("Pembaruan WaDesk"),
+            MB_OK | style | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
+}
+
 // Runs from a separate copy so the installed executable can be replaced.
 pub fn run_update_worker() -> anyhow::Result<bool> {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.get(1).map_or(true, |a| a != "--apply-update") {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let Some(job) = UpdateJob::from_args(&args)? else {
         return Ok(false);
+    };
+    let notice = crate::win32::shutdown::on_update_notice(|| {
+        worker_message(
+            "Pembaruan WaDesk sedang dipasang, jadi akun belum dapat dibuka.\n\nAkun yang memulai pembaruan akan terbuka kembali setelah selesai. Buka akun lain sesudah itu.",
+            MB_ICONINFORMATION,
+        )
+    })
+    .map_err(|err| eprintln!("Update notice: {err}"))
+    .ok();
+    let lock = crate::win32::shutdown::acquire_update_lock()?;
+    if !lock.is_primary() {
+        // Another account is already installing an update.
+        return Ok(true);
     }
-    anyhow::ensure!(args.len() == 7, "Invalid updater arguments");
-    let pid = args[2].to_string_lossy().parse::<u32>()?;
-    unsafe {
-        use windows::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
-        };
-        if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            let result = WaitForSingleObject(process, 60000);
-            let _ = windows::Win32::Foundation::CloseHandle(process);
-            anyhow::ensure!(result.0 == 0, "WaDesk did not exit");
-        }
-    }
-    let destination = Path::new(&args[4])
+    let destination = job
+        .exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Missing install directory"))?;
-    let result = std::process::Command::new(&args[3])
-        .args([
-            "/VERYSILENT",
-            "/SUPPRESSMSGBOXES",
-            "/NORESTART",
-            "/CLOSEAPPLICATIONS",
-        ])
-        .arg(format!("/DIR={}", destination.display()))
-        .arg(format!("/LOG={}", Path::new(&args[5]).display()))
-        .status();
-    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&args[6])?)?;
-    state["status"] = serde_json::json!(match &result {
-        Ok(code) if code.success() => "finished",
-        _ => "failed",
-    });
-    state["exitCode"] = serde_json::json!(result.as_ref().ok().and_then(|code| code.code()));
-    std::fs::write(&args[6], serde_json::to_vec(&state)?)?;
-    std::process::Command::new(&args[4]).spawn()?;
+    let blocked = apply_update(
+        &job,
+        || {
+            if !wait_for_exit(job.pid, Duration::from_secs(60)) {
+                return Err(Blocked::default());
+            }
+            crate::win32::shutdown::close_all_instances(Duration::from_secs(30), || {
+                exe_in_use(&job.exe)
+            })
+        },
+        || {
+            std::process::Command::new(&job.installer)
+                .args([
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/CLOSEAPPLICATIONS",
+                ])
+                .arg(format!("/DIR={}", destination.display()))
+                .arg(format!("/LOG={}", job.log.display()))
+                .status()
+        },
+        || {
+            drop(lock);
+            std::process::Command::new(&job.exe)
+                .arg("--profile")
+                .arg(&job.profile)
+                .spawn()
+                .map(|_| ())
+        },
+    )?;
+    if let Some(blocked) = blocked {
+        // The update is no longer being installed.
+        if let Some(notice) = notice {
+            notice.stop();
+        }
+        worker_message(&blocked_message(&blocked), MB_ICONWARNING);
+    }
     Ok(true)
 }
 
@@ -444,25 +627,45 @@ pub fn execute_preloaded_installer(hwnd: HWND, version: &str) {
     }
 }
 
+/// Pesan hasil pembaruan dan apakah pembaruan gagal. `None` selama proses pemasang masih
+/// bekerja: file statusnya belum boleh dihapus.
+fn update_result(result: &serde_json::Value, installing: bool) -> Option<(Option<String>, bool)> {
+    let target = result["version"].as_str().unwrap_or_default();
+    match result["status"].as_str() {
+        Some("installing") if installing => None,
+        // The updater has already told the user why.
+        Some("blocked") => Some((None, true)),
+        _ if target == CURRENT_VERSION => Some((
+            Some(format!("Pembaruan selesai. WaDesk v{CURRENT_VERSION} sedang berjalan.")),
+            false,
+        )),
+        _ => Some((
+            Some(format!(
+                "Pembaruan belum berhasil. Versi berjalan {CURRENT_VERSION}, target {target}. Log pemasangan: {}",
+                result["log"].as_str().unwrap_or_default()
+            )),
+            true,
+        )),
+    }
+}
+
 pub fn on_ui_ready(hwnd: HWND) {
     let state = crate::config::AppPaths::for_profile("default")
         .config_dir
         .join("update-result.json");
-    if let Ok(bytes) = std::fs::read(&state) {
-        if let Ok(result) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            let target = result["version"].as_str().unwrap_or_default();
-            let message = if target == CURRENT_VERSION {
-                format!("Pembaruan selesai. WaDesk v{CURRENT_VERSION} sedang berjalan.")
-            } else {
-                format!("Pembaruan belum berhasil. Versi berjalan {CURRENT_VERSION}, target {target}. Log pemasangan: {}",result["log"].as_str().unwrap_or_default())
-            };
+    let result = std::fs::read(&state)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| update_result(&value, crate::win32::shutdown::update_in_progress()));
+    if let Some((message, failed)) = result {
+        if let Some(message) = message {
             notice(hwnd, "wadeskShowToast", &message);
             crate::gui::tray::TrayIcon::show_balloon_static(hwnd, "Status pembaruan", &message);
-            if target != CURRENT_VERSION {
-                snooze_update();
-            }
-            let _ = std::fs::remove_file(state);
         }
+        if failed {
+            snooze_update();
+        }
+        let _ = std::fs::remove_file(state);
     }
     if !STARTED.swap(true, Ordering::SeqCst) {
         spawn_background_update_check(hwnd, true);
@@ -730,6 +933,118 @@ Run the installer or portable exe.
         ));
 
         let _ = std::fs::remove_file(test_file);
+    }
+
+    fn job(dir: &Path) -> UpdateJob {
+        UpdateJob {
+            pid: 42,
+            installer: dir.join("setup file.exe"),
+            exe: dir.join("wadesk.exe"),
+            log: dir.join("install.log"),
+            state: dir.join("missing").join("update-result.json"),
+            version: "9.9.9".into(),
+            profile: "work account".into(),
+        }
+    }
+
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        std::os::windows::process::ExitStatusExt::from_raw(code)
+    }
+
+    #[test]
+    fn worker_arguments_keep_the_account() {
+        let job = job(Path::new("C:\\Program Files"));
+        assert_eq!(
+            UpdateJob::from_args(&job.to_args()).unwrap(),
+            Some(job.clone())
+        );
+        assert!(UpdateJob::from_args(&job.to_args()[..6]).is_err());
+        assert_eq!(UpdateJob::from_args(&[]).unwrap(), None);
+        assert_eq!(UpdateJob::from_args(&["--profile".into()]).unwrap(), None);
+    }
+
+    #[test]
+    fn worker_relaunches_without_a_status_file_and_never_installs_when_blocked() {
+        let dir = std::env::temp_dir().join(format!("wadesk_job_{:016x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut job = job(&dir);
+        for has_state_dir in [false, true] {
+            for (close, code, status) in [
+                (Ok(()), 0, "finished"),
+                (Ok(()), 5, "failed"),
+                (
+                    Err(Blocked {
+                        running: vec!["WaDesk - Kantor".into()],
+                        closed: Vec::new(),
+                    }),
+                    0,
+                    "blocked",
+                ),
+            ] {
+                let (mut installed, mut relaunched) = (false, false);
+                let blocked = apply_update(
+                    &job,
+                    || close.clone(),
+                    || {
+                        installed = true;
+                        Ok(exit_status(code))
+                    },
+                    || {
+                        relaunched = true;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(blocked, close.clone().err());
+                assert_eq!(installed, close.is_ok());
+                assert!(relaunched);
+                if has_state_dir {
+                    let state: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&job.state).unwrap()).unwrap();
+                    assert_eq!(state["status"], status);
+                    assert_eq!(state["version"], "9.9.9");
+                }
+            }
+            job.state = dir.join("update-result.json");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_update_names_the_accounts_to_reopen() {
+        let mut blocked = Blocked {
+            running: vec!["WaDesk - Macet".into()],
+            closed: vec!["WaDesk - Kantor".into(), "WaDesk - Rumah".into()],
+        };
+        let text = blocked_message(&blocked);
+        assert!(text.contains("Masih berjalan:\nWaDesk - Macet\n\n"));
+        assert!(text.contains("buka lagi sendiri:\nWaDesk - Kantor\nWaDesk - Rumah\n\n"));
+        blocked.closed.clear();
+        assert!(!blocked_message(&blocked).contains("buka lagi sendiri"));
+    }
+
+    #[test]
+    fn status_survives_reloads_while_the_installer_runs() {
+        let value = |status, version| serde_json::json!({"status": status, "version": version});
+        assert!(update_result(&value("installing", "9.9.9"), true).is_none());
+        let (message, failed) = update_result(&value("installing", "9.9.9"), false).unwrap();
+        assert!(failed && message.unwrap().contains("9.9.9"));
+        let (message, failed) = update_result(&value("finished", CURRENT_VERSION), false).unwrap();
+        assert!(!failed && message.is_some());
+        assert_eq!(
+            update_result(&value("blocked", "9.9.9"), false),
+            Some((None, true))
+        );
+    }
+
+    #[test]
+    fn a_running_program_is_in_use() {
+        assert!(exe_in_use(&std::env::current_exe().unwrap()));
+        let file = std::env::temp_dir().join(format!("wadesk_exe_{:016x}", rand::random::<u64>()));
+        std::fs::write(&file, b"idle").unwrap();
+        assert!(!exe_in_use(&file));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!exe_in_use(&file));
     }
 
     #[test]

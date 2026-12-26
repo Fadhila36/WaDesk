@@ -152,11 +152,11 @@
 
         // Pintasan keyboard Ctrl + Shift + P atau Ctrl + Shift + B untuk toggle privacy blur
         document.addEventListener('keydown', function (ev) {
-            if (ev.repeat || !ev.ctrlKey || !ev.shiftKey) { return; }
+            if (!ev.ctrlKey || !ev.shiftKey) { return; }
             if (ev.key !== 'P' && ev.key !== 'p' && ev.key !== 'B' && ev.key !== 'b') { return; }
             ev.preventDefault();
             ev.stopPropagation();
-            window.wadeskPrivacy.toggle();
+            if (!ev.repeat) { window.wadeskPrivacy.toggle(); }
         }, true);
         if (window === window.top && window.chrome && window.chrome.webview) {
             window.chrome.webview.postMessage({type:'ui_ready'});

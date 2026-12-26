@@ -1,28 +1,34 @@
 use crate::config::UserPreferences;
 use crate::error::{Result, WaDeskError};
 use crate::gui::state::WindowState;
-use crate::gui::tray::{TrayIcon, WM_TRAYICON};
+use crate::gui::tray::{
+    ensure_icon, taskbar_created_message, TrayIcon, TRAY_RETRY_TIMER, WM_TRAYICON,
+};
 use crate::webview::controller::WebViewHost;
 use crate::win32::dwm::set_dark_titlebar;
+use crate::win32::instance::{
+    is_marked, mark_window, retire_window, show_message, show_window, WINDOW_CLASS,
+};
 use crate::win32::qos::set_eco_qos;
+use crate::win32::shutdown::close_for_update_message;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT,
+    GetFocus, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, GetClientRect,
-    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, LoadIconW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
-    ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, InsertMenuW, IsWindowVisible, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDI_APPLICATION, MF_BYPOSITION, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, WA_INACTIVE, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
-    WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETICON, WM_SIZE, WM_USER,
-    WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETFOCUS, WM_SETICON, WM_SIZE,
+    WM_SYSKEYDOWN, WM_USER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 
 static CACHE_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
@@ -31,34 +37,133 @@ pub fn init_cache_dir(path: &std::path::Path) {
     *CACHE_DIR.lock().unwrap() = Some(path.to_path_buf());
 }
 
-static PREFS: std::sync::Mutex<Option<UserPreferences>> = std::sync::Mutex::new(None);
+struct LivePreferences {
+    prefs: UserPreferences,
+    unsaved_hide: Option<UnsavedHide>,
+}
+
+/// `hide_notification_content` yang sudah diterapkan tetapi gagal disimpan.
+#[derive(Clone, Copy)]
+struct UnsavedHide {
+    value: bool,
+    /// Isi file saat diubah; `None` jika tidak ada atau tidak dapat dibaca.
+    file: Option<bool>,
+}
+
+/// Nilai yang berlaku jika file berisi `saved`. Menyembunyikan selalu menang. Menampilkan
+/// hanya berlaku selama isi file belum berubah: jika akun lain mengubahnya, isi file dipakai.
+fn effective_hide(unsaved: &mut Option<UnsavedHide>, saved: bool) -> bool {
+    match unsaved {
+        Some(unsaved) if unsaved.value || unsaved.file == Some(saved) => unsaved.value,
+        _ => {
+            *unsaved = None;
+            saved
+        }
+    }
+}
+
+impl LivePreferences {
+    /// Mengambil `hide_notification_content` dari file dan menghasilkan isi file itu.
+    fn sync(&mut self, path: &std::path::Path) -> Option<bool> {
+        let saved = UserPreferences::read(path)
+            .ok()
+            .flatten()?
+            .hide_notification_content;
+        self.prefs.hide_notification_content = effective_hide(&mut self.unsaved_hide, saved);
+        Some(saved)
+    }
+}
+
+static PREFS: std::sync::Mutex<Option<LivePreferences>> = std::sync::Mutex::new(None);
 static PREFS_PATH: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
-pub fn init_preferences(path: &std::path::Path) {
-    let prefs = UserPreferences::load_or_default(path);
-    *PREFS.lock().unwrap() = Some(prefs);
+/// Memuat preferensi. Jika file rusak atau tidak dapat dibaca, pengaturan privasi
+/// dianggap aktif dan error dikembalikan agar pengguna diberi tahu.
+pub fn init_preferences(path: &std::path::Path) -> Result<()> {
     *PREFS_PATH.lock().unwrap() = Some(path.to_path_buf());
+    let (prefs, result) = match UserPreferences::read(path) {
+        Ok(prefs) => (prefs.unwrap_or_default(), Ok(())),
+        Err(err) => (UserPreferences::protective(), Err(err)),
+    };
+    *PREFS.lock().unwrap() = Some(LivePreferences {
+        prefs,
+        unsaved_hide: None,
+    });
+    result
 }
 
+/// Preferensi jendela ini. `hide_notification_content` selalu diambil dari file, karena
+/// akun lain dapat mengubahnya selagi proses ini berjalan, kecuali perubahan di jendela ini
+/// belum tersimpan (lihat `effective_hide`). Jika file tidak dapat dibaca, nilai terakhir
+/// yang diketahui tetap berlaku.
 pub fn get_preferences() -> UserPreferences {
-    PREFS.lock().unwrap().clone().unwrap_or_default()
-}
-
-pub fn save_current_preferences() {
-    let prefs = PREFS.lock().unwrap().clone();
     let path = PREFS_PATH.lock().unwrap().clone();
-    if let (Some(prefs), Some(path)) = (prefs, path) {
-        let _ = prefs.save(&path);
+    let mut guard = PREFS.lock().unwrap();
+    let Some(live) = guard.as_mut() else {
+        return UserPreferences::default();
+    };
+    if let Some(path) = path {
+        live.sync(&path);
+    }
+    live.prefs.clone()
+}
+
+/// Menerapkan `change` pada jendela ini dan pada isi file terbaru, sehingga perubahan
+/// dari akun lain tidak tertimpa. Berikan nilai tetap, bukan `!nilai`: isi file dapat
+/// berbeda dari yang dilihat pengguna. Jika gagal disimpan, perubahan tetap berlaku
+/// sampai WaDesk ditutup, dan `hide_notification_content` ikut disimpan pada perubahan
+/// berikutnya yang berhasil.
+pub fn update_preferences<F: Fn(&mut UserPreferences)>(change: F) -> Result<()> {
+    let path = PREFS_PATH.lock().unwrap().clone();
+    let mut guard = PREFS.lock().unwrap();
+    let Some(live) = guard.as_mut() else {
+        return Ok(());
+    };
+    let Some(path) = path else {
+        change(&mut live.prefs);
+        return Ok(());
+    };
+    let file = live.sync(&path);
+    let before = live.prefs.clone();
+    change(&mut live.prefs);
+    let mut unsaved = live.unsaved_hide;
+    let value = live.prefs.hide_notification_content;
+    // Pilihan juga diingat jika nilainya sudah sama: akun lain dapat mengubah file sesudahnya.
+    let mut opposite = before.clone();
+    opposite.hide_notification_content = !value;
+    change(&mut opposite);
+    if opposite.hide_notification_content == value {
+        live.unsaved_hide = Some(UnsavedHide { value, file });
+    }
+    let saved = UserPreferences::update(&path, &before, |prefs| {
+        prefs.hide_notification_content =
+            effective_hide(&mut unsaved, prefs.hide_notification_content);
+        change(prefs);
+    })?;
+    live.unsaved_hide = None;
+    live.prefs.hide_notification_content = saved.hide_notification_content;
+    Ok(())
+}
+
+/// Seperti `update_preferences`, dan memberi tahu pengguna jika gagal disimpan.
+pub fn change_preferences<F: Fn(&mut UserPreferences)>(hwnd: HWND, change: F) {
+    if let Err(err) = update_preferences(change) {
+        eprintln!("Preferences: {err}");
+        TrayIcon::show_balloon_static(
+            hwnd,
+            "Pengaturan tidak dapat disimpan",
+            "Perubahan hanya berlaku sampai WaDesk ditutup. Coba ubah lagi sebentar lagi.",
+        );
     }
 }
 
-pub fn update_preferences<F: FnOnce(&mut UserPreferences)>(f: F) {
-    let mut p = PREFS.lock().unwrap();
-    if let Some(ref mut prefs) = *p {
-        f(prefs);
-    }
-    drop(p);
-    save_current_preferences();
+pub fn report_preferences_error(hwnd: HWND, err: &WaDeskError) {
+    eprintln!("Preferences: {err}");
+    TrayIcon::show_balloon_static(
+        hwnd,
+        "Pengaturan tidak dapat dibaca",
+        "Demi privasi, Privacy Blur, Media Blur dan Sembunyikan Isi Notifikasi diaktifkan. Periksa pengaturan di menu tray.",
+    );
 }
 
 pub fn apply_preferences_to_hwnd(hwnd: HWND) {
@@ -78,17 +183,88 @@ pub fn apply_preferences_to_hwnd(hwnd: HWND) {
 }
 
 pub fn toggle_privacy_blur(hwnd: HWND) {
-    update_preferences(|p| p.privacy_blur = !p.privacy_blur);
+    let enabled = !get_preferences().privacy_blur;
+    change_preferences(hwnd, |p| p.privacy_blur = enabled);
     apply_preferences_to_hwnd(hwnd);
+}
+
+pub fn report_accounts_error(hwnd: HWND, err: &WaDeskError) {
+    eprintln!("Accounts: {err}");
+    TrayIcon::show_balloon_static(
+        hwnd,
+        "Daftar akun tidak dapat diakses",
+        "Perubahan tidak disimpan dan accounts.json tidak ditimpa. Coba lagi, atau periksa accounts.json dan salinan .corrupt di %APPDATA%\\WaDesk.",
+    );
 }
 
 pub const WM_DISPATCH_UI: u32 = WM_USER + 100;
 
-pub const HOTKEY_PRIVACY: i32 = 101;
-pub const HOTKEY_OVERLAY: i32 = 102;
-pub const HOTKEY_MINIMIZE: i32 = 103;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    Privacy,
+    Accounts,
+    Minimize,
+}
+
+/// Shortcuts typed while the host window itself has focus. Keys typed in the web
+/// content never reach this window; the injected scripts handle those.
+fn host_shortcut(vk: usize, ctrl: bool, shift: bool, alt: bool) -> Option<Shortcut> {
+    if !ctrl || alt {
+        return None;
+    }
+    match (vk as u8, shift) {
+        (b'P', true) => Some(Shortcut::Privacy),
+        (b'A', true) => Some(Shortcut::Accounts),
+        (b'M', false) => Some(Shortcut::Minimize),
+        _ => None,
+    }
+}
+
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Memindahkan fokus keyboard dari jendela induk ke halaman. Selama menu tray terbuka
+/// fokus tetap di jendela induk, supaya menu dapat dipakai dengan keyboard.
+fn focus_page(hwnd: HWND) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    };
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if ptr == 0 || MENU_OPEN.load(Ordering::SeqCst) || !IsWindowVisible(hwnd).as_bool() {
+            return;
+        }
+        let controller = (*(ptr as *const ICoreWebView2Controller)).clone();
+        let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+    }
+}
+
+/// Satu-satunya jalur untuk menampilkan kembali jendela dari tray.
+pub fn restore_from_tray(hwnd: HWND) {
+    show_window(hwnd);
+    unsafe {
+        let _ = SetForegroundWindow(hwnd);
+        if GetFocus() == hwnd {
+            focus_page(hwnd);
+        }
+    }
+    set_eco_qos(false);
+    if get_preferences().mute_on_minimize {
+        crate::win32::audio::set_audio_muted(false);
+    }
+}
+
+pub fn minimize_to_tray(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    set_eco_qos(true);
+    if get_preferences().mute_on_minimize {
+        crate::win32::audio::set_audio_muted(true);
+    }
+}
 
 pub struct WindowConfig {
+    pub profile_id: String,
     pub title: String,
     pub width: i32,
     pub height: i32,
@@ -112,7 +288,7 @@ impl AppWindow {
                 LoadIconW(None, IDI_APPLICATION).unwrap_or(HICON(std::ptr::null_mut()))
             });
 
-            let class_name = w!("WaDeskWindowClass");
+            let class_name = WINDOW_CLASS;
 
             let wnd_class = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -149,6 +325,9 @@ impl AppWindow {
             )
             .map_err(|e| WaDeskError::Win32(format!("CreateWindowExW failed: {}", e)))?;
 
+            mark_window(hwnd, &config.profile_id)?;
+            crate::gui::updater::set_profile(&config.profile_id);
+
             // Set big & small icon on window frame and taskbar
             let _ = SendMessageW(
                 hwnd,
@@ -165,11 +344,6 @@ impl AppWindow {
 
             set_dark_titlebar(hwnd);
             state.apply_to_hwnd(hwnd);
-
-            // Register desktop hotkeys
-            let _ = RegisterHotKey(hwnd, HOTKEY_PRIVACY, MOD_CONTROL | MOD_SHIFT, 0x50); // Ctrl+Shift+P
-            let _ = RegisterHotKey(hwnd, HOTKEY_OVERLAY, MOD_CONTROL | MOD_SHIFT, 0x41); // Ctrl+Shift+A
-            let _ = RegisterHotKey(hwnd, HOTKEY_MINIMIZE, MOD_CONTROL, 0x4D); // Ctrl+M
 
             let tray = TrayIcon::new(hwnd, &config.title, hicon);
             let is_visible = Arc::new(AtomicBool::new(true));
@@ -201,6 +375,10 @@ impl AppWindow {
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             set_eco_qos(false);
             self.is_visible.store(true, Ordering::SeqCst);
+            // The window can already be active, and then no WM_SETFOCUS follows.
+            if GetFocus() == self.hwnd {
+                focus_page(self.hwnd);
+            }
         }
     }
 
@@ -225,11 +403,15 @@ impl AppWindow {
 
 impl Drop for AppWindow {
     fn drop(&mut self) {
+        // Jendela tetap ada sampai proses berakhir; jangan biarkan kosong di belakang dialog
+        // kegagalan. DestroyWindow akan mengirim WM_QUIT dan langsung menutup dialog itu.
+        // Penandanya dilepas dahulu supaya WaDesk yang dibuka lagi tidak menampilkan jendela ini.
+        retire_window(self.hwnd);
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
         crate::gui::updater::execute_pending_install_on_exit();
         unsafe {
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_PRIVACY);
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_OVERLAY);
-            let _ = UnregisterHotKey(self.hwnd, HOTKEY_MINIMIZE);
             let ctrl_ptr = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             if ctrl_ptr != 0 {
                 let _ = Box::from_raw(ctrl_ptr as *mut webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller);
@@ -501,6 +683,7 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+    MENU_OPEN.store(true, Ordering::SeqCst);
     let _ = SetForegroundWindow(hwnd);
 
     let cmd = TrackPopupMenu(
@@ -513,14 +696,13 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
         None,
     );
     let _ = DestroyMenu(menu);
+    MENU_OPEN.store(false, Ordering::SeqCst);
+    if GetFocus() == hwnd {
+        focus_page(hwnd);
+    }
 
     if matches!(cmd.0, 2003 | 2008 | 2010 | 2011 | 2015) {
-        let _ = ShowWindow(hwnd, SW_RESTORE);
-        let _ = SetForegroundWindow(hwnd);
-        set_eco_qos(false);
-        if prefs.mute_on_minimize {
-            crate::win32::audio::set_audio_muted(false);
-        }
+        restore_from_tray(hwnd);
     }
     match cmd.0 as u32 {
         2015 => eval_script_on_hwnd(
@@ -558,23 +740,15 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             }
         }
         2013 => {
-            update_preferences(|p| p.hide_notification_content = !p.hide_notification_content);
+            let enabled = !prefs.hide_notification_content;
+            change_preferences(hwnd, |p| p.hide_notification_content = enabled);
         }
         2001 => {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-            set_eco_qos(false);
-            if prefs.mute_on_minimize {
-                crate::win32::audio::set_audio_muted(false);
-            }
+            restore_from_tray(hwnd);
         }
         2002 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.privacy_blur = !prefs.privacy_blur;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.privacy_blur;
+            change_preferences(hwnd, |p| p.privacy_blur = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2003 => {
@@ -584,30 +758,18 @@ unsafe fn show_tray_popup_menu(hwnd: HWND) {
             PostQuitMessage(0);
         }
         2005 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.media_blur = !prefs.media_blur;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.media_blur;
+            change_preferences(hwnd, |p| p.media_blur = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2006 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.auto_blur_inactive = !prefs.auto_blur_inactive;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.auto_blur_inactive;
+            change_preferences(hwnd, |p| p.auto_blur_inactive = enabled);
             apply_preferences_to_hwnd(hwnd);
         }
         2007 => {
-            let mut p = PREFS.lock().unwrap();
-            if let Some(ref mut prefs) = *p {
-                prefs.mute_on_minimize = !prefs.mute_on_minimize;
-            }
-            drop(p);
-            save_current_preferences();
+            let enabled = !prefs.mute_on_minimize;
+            change_preferences(hwnd, |p| p.mute_on_minimize = enabled);
         }
         2008 => {
             crate::gui::updater::trigger_manual_update_or_install(hwnd);
@@ -686,6 +848,28 @@ unsafe extern "system" fn wnd_proc(
             check_cache_schedule(hwnd);
             LRESULT(0)
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMER if wparam.0 == TRAY_RETRY_TIMER => {
+            ensure_icon(hwnd);
+            LRESULT(0)
+        }
+        _ if msg == show_message() => {
+            // The sender may have found this window just before it was retired.
+            let shown = is_marked(hwnd);
+            if shown {
+                restore_from_tray(hwnd);
+            }
+            LRESULT(shown as isize)
+        }
+        _ if msg == close_for_update_message() => {
+            // The update is already being installed; this instance must not start another one.
+            crate::gui::updater::cancel_scheduled_install();
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ if msg == taskbar_created_message() => {
+            ensure_icon(hwnd);
+            LRESULT(0)
+        }
         WM_ACTIVATE => {
             let active_state = (wparam.0 & 0xFFFF) as u32;
             if active_state == WA_INACTIVE {
@@ -701,6 +885,11 @@ unsafe extern "system" fn wnd_proc(
                     "window.wadeskOnWindowFocus && window.wadeskOnWindowFocus();",
                 );
             }
+            // The default handler gives this window the keyboard focus; WM_SETFOCUS passes it on.
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_SETFOCUS => {
+            focus_page(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
@@ -725,33 +914,24 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_HOTKEY => {
-            match wparam.0 as i32 {
-                HOTKEY_PRIVACY => {
-                    let mut p = PREFS.lock().unwrap();
-                    if let Some(ref mut prefs) = *p {
-                        prefs.privacy_blur = !prefs.privacy_blur;
-                    }
-                    drop(p);
-                    save_current_preferences();
-                    apply_preferences_to_hwnd(hwnd);
-                }
-                HOTKEY_OVERLAY => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    eval_script_on_hwnd(
+        // Without a focused window, Windows sends plain keys as WM_SYSKEYDOWN.
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+            let Some(shortcut) =
+                host_shortcut(wparam.0, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU))
+            else {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            };
+            // Bit 30 is set while the key is held down.
+            if lparam.0 & (1 << 30) == 0 {
+                match shortcut {
+                    Shortcut::Privacy => toggle_privacy_blur(hwnd),
+                    Shortcut::Accounts => eval_script_on_hwnd(
                         hwnd,
                         "window.wadeskOverlay && window.wadeskOverlay.open();",
-                    );
+                    ),
+                    Shortcut::Minimize => minimize_to_tray(hwnd),
                 }
-                HOTKEY_MINIMIZE => {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    set_eco_qos(true);
-                    if get_preferences().mute_on_minimize {
-                        crate::win32::audio::set_audio_muted(true);
-                    }
-                }
-                _ => {}
             }
             LRESULT(0)
         }
@@ -759,12 +939,7 @@ unsafe extern "system" fn wnd_proc(
             let evt = (lparam.0 & 0xFFFF) as u32;
             match evt {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK | 0x405 => {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                    set_eco_qos(false);
-                    if get_preferences().mute_on_minimize {
-                        crate::win32::audio::set_audio_muted(false);
-                    }
+                    restore_from_tray(hwnd);
                     if evt == 0x405 {
                         eval_script_on_hwnd(
                             hwnd,
@@ -784,11 +959,7 @@ unsafe extern "system" fn wnd_proc(
                 return LRESULT(0);
             }
             // Minimize to tray on close button click
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            set_eco_qos(true);
-            if get_preferences().mute_on_minimize {
-                crate::win32::audio::set_audio_muted(true);
-            }
+            minimize_to_tray(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -796,5 +967,23 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_shortcuts_need_exact_modifiers() {
+        let find = |key: u8, ctrl, shift, alt| host_shortcut(key as usize, ctrl, shift, alt);
+        assert_eq!(find(b'P', true, true, false), Some(Shortcut::Privacy));
+        assert_eq!(find(b'A', true, true, false), Some(Shortcut::Accounts));
+        assert_eq!(find(b'M', true, false, false), Some(Shortcut::Minimize));
+        assert_eq!(find(b'M', true, true, false), None);
+        assert_eq!(find(b'M', true, false, true), None);
+        assert_eq!(find(b'M', false, false, false), None);
+        assert_eq!(find(b'A', true, false, false), None);
+        assert_eq!(find(b'P', false, true, false), None);
     }
 }

@@ -9,7 +9,8 @@ mod windows_app {
     use wadesk::security::token::TokenManager;
     use wadesk::server::start_loopback_server;
     use wadesk::win32::audio::rename_audio_session;
-    use wadesk::win32::instance::SingleInstanceGuard;
+    use wadesk::win32::instance::{launch, Launch};
+    use wadesk::win32::shutdown::{request_update_notice, update_in_progress};
 
     fn parse_cli_args() -> (String, bool, bool) {
         let args: Vec<String> = env::args().collect();
@@ -43,49 +44,116 @@ mod windows_app {
         (DEFAULT_PROFILE_ID.to_string(), false, start_minimized)
     }
 
+    fn new_account(profile_id: &str) -> Account {
+        Account {
+            id: profile_id.to_string(),
+            name: if profile_id == DEFAULT_PROFILE_ID {
+                "Account 1".to_string()
+            } else {
+                format!("Account {}", profile_id)
+            },
+            service: "WA".to_string(),
+            autostart: true,
+        }
+    }
+
+    /// Selama pembaruan dipasang tidak ada akun yang boleh dibuka. Tidak menampilkan apa pun di
+    /// sini: proses ini harus segera keluar supaya wadesk.exe dapat diganti.
+    fn blocked_by_update(start_minimized: bool) -> bool {
+        let blocked = update_in_progress();
+        if blocked && !start_minimized {
+            request_update_notice();
+        }
+        blocked
+    }
+
+    fn show_info(text: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe {
+            MessageBoxW(
+                None,
+                windows::core::PCWSTR(text.as_ptr()),
+                windows::core::w!("WaDesk"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+
     pub fn run() -> anyhow::Result<()> {
         let (cli_profile_id, is_explicit, start_minimized) = parse_cli_args();
+        if blocked_by_update(start_minimized) {
+            return Ok(());
+        }
         let default_paths = AppPaths::for_profile(DEFAULT_PROFILE_ID);
         default_paths.ensure_dirs()?;
 
-        // Load or initialize accounts manifest
-        let mut manifest = AccountsManifest::load_or_default(&default_paths.accounts_file);
-
-        // Jika cold launch (buka dari shortcut tanpa parameter), gunakan akun terakhir yang dipakai
-        let profile_id = if !is_explicit {
-            manifest.get_last_active_id()
-        } else {
-            cli_profile_id
+        // Pilih akun dan catat sebagai yang terakhir dipakai. Jika daftar akun tidak dapat
+        // dibaca, tetap jalankan profilnya tanpa menyimpan apa pun.
+        let fallback_id = cli_profile_id.clone();
+        let selected = AccountsManifest::update(&default_paths.accounts_file, |manifest| {
+            // Jika cold launch (buka dari shortcut tanpa parameter), gunakan akun terakhir yang dipakai
+            let profile_id = if is_explicit {
+                cli_profile_id
+            } else {
+                manifest.get_last_active_id()
+            };
+            let account = manifest.get(&profile_id).cloned().unwrap_or_else(|| {
+                let new_acct = new_account(&profile_id);
+                manifest.add_or_update(new_acct.clone());
+                new_acct
+            });
+            manifest.set_last_active(&profile_id);
+            account
+        });
+        let (account, accounts_error) = match selected {
+            Ok((_, account)) => (account, None),
+            Err(err) => (new_account(&fallback_id), Some(err)),
         };
+        let profile_id = account.id.clone();
 
         let paths = AppPaths::for_profile(&profile_id);
-        paths.ensure_dirs()?;
-
-        let account = manifest.get(&profile_id).cloned().unwrap_or_else(|| {
-            let new_acct = Account {
-                id: profile_id.clone(),
-                name: if profile_id == DEFAULT_PROFILE_ID {
-                    "Account 1".to_string()
-                } else {
-                    format!("Account {}", profile_id)
-                },
-                service: "WA".to_string(),
-                autostart: true,
-            };
-            manifest.add_or_update(new_acct.clone());
-            new_acct
-        });
-        manifest.set_last_active(&profile_id);
-        manifest.save(&default_paths.accounts_file)?;
-
         let window_title = format!("{} - {}", APP_NAME, account.name);
 
         // 1. Single Instance check per profile
-        let guard = SingleInstanceGuard::acquire(&profile_id)?;
-        if !guard.is_primary() {
-            guard.focus_existing_window(&window_title);
+        let launched = launch(
+            &profile_id,
+            &window_title,
+            std::time::Duration::from_secs(5),
+        )?;
+        if matches!(launched, Launch::Shown) {
             return Ok(());
         }
+        // Pembaruan dapat dimulai selama menunggu instance lain.
+        if blocked_by_update(start_minimized) {
+            return Ok(());
+        }
+        let Launch::Primary(guard) = launched else {
+            if !start_minimized {
+                show_info(&format!(
+                    "Akun \"{}\" sudah berjalan, tetapi jendelanya tidak dapat ditampilkan.\n\nBuka lewat ikon WaDesk di dekat jam, atau coba lagi sebentar lagi.",
+                    account.name
+                ));
+            }
+            return Ok(());
+        };
+        // Akun sudah tercatat di atas, jadi jika sekarang tidak ada, akun itu dihapus sebelum
+        // mutex didapat. Jika daftar tidak dapat dibaca, tetap jalankan seperti di atas.
+        let removed = accounts_error.is_none()
+            && AccountsManifest::load_or_default(&default_paths.accounts_file)
+                .is_ok_and(|manifest| manifest.get(&profile_id).is_none());
+        if removed {
+            drop(guard);
+            if !start_minimized {
+                show_info(&format!(
+                    "Akun \"{}\" baru saja dihapus, jadi tidak dibuka.\n\nBuka WaDesk lagi untuk memakai akun lain.",
+                    account.name
+                ));
+            }
+            return Ok(());
+        }
+        // Setelah guard: folder akun yang sedang dihapus tidak boleh dibuat ulang.
+        paths.ensure_dirs()?;
 
         // 3. Audio session renaming di Windows Volume Mixer
         rename_audio_session(&window_title);
@@ -93,7 +161,9 @@ mod windows_app {
         // 4. Token, Loopback server & Webhook watcher initialization
         let token = TokenManager::get_or_create_token(&paths.token_file)?;
         let paths_clone = paths.clone();
-        let token_clone = token.clone();
+        let webhook_secret =
+            TokenManager::get_or_create_webhook_secret(&paths.webhook_secret_file, &token)?;
+        let discovery_secret = webhook_secret.clone();
         let profile_id_clone = profile_id.clone();
         let account_name_clone = account.name.clone();
         let webhooks_file = paths.webhooks_file.clone();
@@ -103,7 +173,7 @@ mod windows_app {
             .build()?;
 
         rt.spawn(async move {
-            if let Err(err) = start_loopback_server(token, &paths_clone).await {
+            if let Err(err) = start_loopback_server(token, &discovery_secret, &paths_clone).await {
                 eprintln!("Cannot start MCP: {err}");
             }
         });
@@ -111,7 +181,7 @@ mod windows_app {
         rt.spawn(async move {
             wadesk::webhooks::watcher::run_webhook_watcher_task(
                 webhooks_file,
-                token_clone,
+                webhook_secret,
                 profile_id_clone,
                 account_name_clone,
             )
@@ -126,17 +196,25 @@ mod windows_app {
             );
         }
 
-        wadesk::gui::window::init_preferences(&paths.prefs_file);
+        let preferences_error = wadesk::gui::window::init_preferences(&paths.prefs_file).err();
         wadesk::gui::window::init_cache_dir(&paths.user_data_dir);
         let window_state = WindowState::load_or_default(&paths.window_state_file);
         let mut window = AppWindow::create(
             WindowConfig {
+                profile_id: profile_id.clone(),
                 title: window_title,
                 width: window_state.width,
                 height: window_state.height,
             },
             &window_state,
         )?;
+
+        if let Some(err) = accounts_error {
+            wadesk::gui::window::report_accounts_error(window.hwnd, &err);
+        }
+        if let Some(err) = preferences_error {
+            wadesk::gui::window::report_preferences_error(window.hwnd, &err);
+        }
 
         // 6. Attach active WebView2 instance to window & register MCP tool dispatcher
         match wadesk::webview::controller::WebViewHost::create(
@@ -153,41 +231,17 @@ mod windows_app {
                         Box::pin(async move {
                             let req_id = coord.next_id();
                             let rx = coord.register(&req_id);
-                            let script = format!(
-                                "(function() {{\
-                                var id = {};\
-                                var fn = {};\
-                                var args = {};\
-                                if (window.wadeskAgent) {{\
-                                    window.wadeskAgent.call(id, fn, args);\
-                                }} else if (window.chrome && window.chrome.webview) {{\
-                                    window.chrome.webview.postMessage({{\
-                                        type: 'agent_reply',\
-                                        id: id,\
-                                        result: {{\
-                                            ready: false,\
-                                            service: 'WA',\
-                                            title: document.title || 'WhatsApp',\
-                                            error: 'WhatsApp Web is still loading or connecting'\
-                                        }}\
-                                    }});\
-                                }}\
-                            }})();",
-                                serde_json::to_string(&req_id).map_err(|e| e.to_string())?,
-                                serde_json::to_string(&name).map_err(|e| e.to_string())?,
-                                serde_json::to_string(&args.to_string())
-                                    .map_err(|e| e.to_string())?
-                            );
+                            let script = wadesk::server::mcp::agent_script(
+                                &req_id,
+                                &name,
+                                &args,
+                                std::time::SystemTime::now(),
+                            )?;
                             wadesk::gui::window::eval_script(
                                 windows::Win32::Foundation::HWND(hwnd_val as *mut _),
                                 &script,
                             );
-                            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await
-                            {
-                                Ok(Ok(val)) => Ok(val),
-                                Ok(Err(_)) => Err("RPC channel closed".to_string()),
-                                Err(_) => Err("Agent RPC request timed out".to_string()),
-                            }
+                            rx.await.map_err(|_| "RPC channel closed".to_string())
                         })
                     },
                 ));
@@ -219,7 +273,7 @@ fn main() -> anyhow::Result<()> {
     if wadesk::gui::updater::run_update_worker()? {
         return Ok(());
     }
-    windows_app::run()
+    wadesk::webview::startup::report(windows_app::run())
 }
 
 #[cfg(not(windows))]
@@ -233,11 +287,15 @@ fn main() -> anyhow::Result<()> {
     let paths = wadesk::config::AppPaths::for_profile(wadesk::config::DEFAULT_PROFILE_ID);
     paths.ensure_dirs()?;
     let token = wadesk::security::token::TokenManager::get_or_create_token(&paths.token_file)?;
+    let webhook_secret = wadesk::security::token::TokenManager::get_or_create_webhook_secret(
+        &paths.webhook_secret_file,
+        &token,
+    )?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     rt.block_on(async move {
-        let server = wadesk::server::start_loopback_server(token, &paths).await?;
+        let server = wadesk::server::start_loopback_server(token, &webhook_secret, &paths).await?;
         println!("Listening on http://{}/mcp", server.addr);
         tokio::signal::ctrl_c().await?;
         Ok::<(), anyhow::Error>(())
