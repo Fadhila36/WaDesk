@@ -2,7 +2,7 @@
 //! Real windows on a separate desktop, so nothing appears on the user's screen and no
 //! WaDesk window of the user can be found or closed.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use wadesk::gui::state::WindowState;
@@ -324,7 +324,8 @@ fn tray_clicks_keep_the_window_maximized() {
 }
 
 thread_local! {
-    static ICONS_ADDED: Cell<usize> = const { Cell::new(0) };
+    /// Window and icon ID of every NIM_ADD request.
+    static ICONS_ADDED: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 #[repr(C)]
@@ -334,12 +335,15 @@ struct CopyData {
     data: *const u32,
 }
 
-/// Stands in for the Explorer taskbar and counts NIM_ADD requests.
+/// Stands in for the Explorer taskbar and records NIM_ADD requests. Other programs of the user,
+/// such as FortiClient, look for a taskbar on every desktop and add their icon here too.
 unsafe extern "system" fn taskbar(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_COPYDATA {
         let data = &*(lp.0 as *const CopyData);
-        if data.kind == 1 && data.len >= 8 && *data.data.add(1) == 0 {
-            ICONS_ADDED.with(|n| n.set(n.get() + 1));
+        // A signature, the request, and NOTIFYICONDATA: size, window, icon ID.
+        if data.kind == 1 && data.len >= 20 && *data.data.add(1) == 0 {
+            let icon = (*data.data.add(3), *data.data.add(4));
+            ICONS_ADDED.with(|icons| icons.borrow_mut().push(icon));
         }
         return LRESULT(1);
     }
@@ -377,7 +381,8 @@ fn the_tray_icon_is_added_late_and_again_after_explorer_restarts() {
             None,
         )
         .unwrap();
-        let added = || ICONS_ADDED.with(Cell::get);
+        let ours = (window.hwnd.0 as u32, TRAY_ID);
+        let added = || ICONS_ADDED.with(|n| n.borrow().iter().filter(|i| **i == ours).count());
         assert!(pump(|| added() == 1, Duration::from_secs(10)), "no retry");
         assert!(
             !pump(|| added() > 1, Duration::from_secs(4)),
