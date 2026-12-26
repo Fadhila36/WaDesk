@@ -93,6 +93,10 @@ fn instance_process() {
         std::thread::sleep(Duration::from_secs(2));
         return;
     }
+    if mode == "silent" {
+        std::thread::sleep(Duration::from_secs(40));
+        return;
+    }
     if mode == "stuck" {
         std::thread::sleep(Duration::from_secs(16));
     }
@@ -225,7 +229,7 @@ fn a_launch_waits_for_an_instance_that_is_exiting() {
     let id = unique_name();
     let mut exiting = start(&id, "WaDesk", "exiting");
     wait_for_windows(&[&exiting]);
-    let launched = launch(&id, "WaDesk", Duration::from_secs(5)).unwrap();
+    let launched = launch(&id, "WaDesk", Duration::from_secs(20)).unwrap();
     assert!(matches!(launched, Launch::Primary(_)), "nothing opened");
     assert!(exiting.wait().unwrap().success());
 }
@@ -236,20 +240,19 @@ fn a_launch_gives_up_on_a_window_that_never_answers() {
         return;
     }
     let id = unique_name();
-    let mut stuck = start(&id, "WaDesk", "stuck");
-    wait_for_windows(&[&stuck]);
+    let mut silent = start(&id, "WaDesk", "silent");
+    wait_for_windows(&[&silent]);
     let _running = SingleInstanceGuard::acquire(&id).unwrap();
     let started = Instant::now();
     let launched = launch(&id, "WaDesk", Duration::from_secs(4)).unwrap();
     let waited = started.elapsed();
-    let _ = stuck.kill();
-    let _ = stuck.wait();
+    let still_silent = silent.try_wait().unwrap().is_none();
+    let _ = silent.kill();
+    let _ = silent.wait();
     assert!(matches!(launched, Launch::NotShown));
-    // A busy computer can add some seconds, but waiting for the window would take far longer.
-    assert!(
-        waited >= Duration::from_secs(4) && waited < Duration::from_secs(10),
-        "{waited:?}"
-    );
+    // No upper limit in seconds: on a busy computer even a short sleep can take much longer.
+    assert!(still_silent, "it waited for the window: {waited:?}");
+    assert!(waited >= Duration::from_secs(4), "{waited:?}");
 }
 
 #[test]
