@@ -287,8 +287,11 @@ fn forces_browser_dpi(layers: &[Layer]) -> bool {
     })
 }
 
-/// Selama nilai ini ada, proses anak dimulai tanpa setelan kompatibilitas dari registry.
-/// Registry tidak diubah, dan variabel semula dipulihkan supaya program lain tidak terpengaruh.
+/// Selama nilai ini ada, `__COMPAT_LAYER` berisi "!" untuk proses anak. Pada PC Windows 11 yang
+/// gagal, browser lalu dimulai tanpa HIGHDPIAWARE dari registry. Ini hasil pengujian, bukan
+/// perilaku terdokumentasi: arsip KB 286705 hanya menyebut "!" sebagai awalan nama layer.
+/// Pengaruhnya pada setelan registry lain belum diketahui. Registry tidak diubah, dan nilai
+/// semula variabel ini dipulihkan sesudahnya.
 pub struct IgnoredLayers {
     previous: Option<OsString>,
 }
@@ -494,8 +497,8 @@ fn webview_text(
         }
         if forces_browser_dpi(layers) {
             text.push_str(
-                "WaDesk sudah mencoba membuka WebView2 tanpa setelan HIGHDPIAWARE itu, jadi \
-                 penyebabnya mungkin hal lain.\n",
+                "WaDesk sudah meminta Windows mengabaikan setelan HIGHDPIAWARE itu, tetapi \
+                 WebView2 tetap gagal.\n",
             );
         }
         text.push_str("WaDesk tidak mengubah setelan ini.\n");
@@ -798,7 +801,11 @@ mod tests {
         assert!(text.contains(BROWSER) && text.contains("HIGHDPIAWARE (pengguna ini)"));
         assert!(text.contains("Change high DPI settings"));
         assert!(text.contains("WaDesk tidak mengubah setelan ini"));
-        assert!(text.contains("sudah mencoba membuka WebView2 tanpa setelan HIGHDPIAWARE"));
+        // Windows mungkin tidak mengabaikannya, jadi setelan itu tidak boleh dianggap bukan penyebab.
+        assert!(text.contains(
+            "sudah meminta Windows mengabaikan setelan HIGHDPIAWARE itu, tetapi WebView2 tetap gagal"
+        ));
+        assert!(!text.contains("hal lain"));
         assert!(!text.contains("all users") && !text.contains("as an administrator"));
 
         let text = webview_text(
@@ -809,7 +816,7 @@ mod tests {
         );
         assert!(text.contains("Change settings for all users"));
         assert!(text.contains("Run this program as an administrator"));
-        assert!(!text.contains("high DPI") && !text.contains("sudah mencoba"));
+        assert!(!text.contains("high DPI") && !text.contains("sudah meminta"));
     }
 
     #[test]

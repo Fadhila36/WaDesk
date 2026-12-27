@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, PoisonError};
 use wadesk::error::WaDeskError;
 use wadesk::webview::controller::WebViewHost;
 use wadesk::webview::startup::{ignore_conflicting_layers, loaded_browser_exe, Cause, Stage};
@@ -60,8 +60,13 @@ fn open_with_default_options(hwnd: HWND, dir: &std::path::Path) -> ICoreWebView2
     rx.recv().unwrap()
 }
 
+/// Semua test di sini mengubah environment proses (APPDATA dan __COMPAT_LAYER).
+static ENVIRONMENT: Mutex<()> = Mutex::new(());
+
 /// Jendela dan folder data sementara untuk satu test; APPDATA asli tidak dipakai.
 fn with_window(test: impl FnOnce(HWND, &std::path::Path)) {
+    // Test yang gagal tidak boleh ikut menggagalkan test berikutnya.
+    let _turn = ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner);
     let root = std::env::temp_dir().join(format!("wadesk-startup-{}", rand::random::<u64>()));
     std::fs::create_dir(&root).unwrap();
     std::env::set_var("APPDATA", &root);
