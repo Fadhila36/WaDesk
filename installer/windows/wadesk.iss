@@ -4,7 +4,7 @@
 #ifndef MyAppName
   #define MyAppName "WaDesk"
 #endif
-#define MyAppVersion "1.0.29"
+#define MyAppVersion "1.0.30"
 #define MyAppPublisher "WaDesk Team"
 #define MyAppURL "https://github.com/Fadhila36/WaDesk"
 #define MyAppExeName "wadesk.exe"
