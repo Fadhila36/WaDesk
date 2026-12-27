@@ -3,7 +3,7 @@
 use std::sync::mpsc;
 use wadesk::error::WaDeskError;
 use wadesk::webview::controller::WebViewHost;
-use wadesk::webview::startup::{loaded_browser_exe, Cause, Stage};
+use wadesk::webview::startup::{ignore_conflicting_layers, loaded_browser_exe, Cause, Stage};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller,
 };
@@ -20,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Halaman kosong dengan opsi bawaan, seperti WaDesk 1.0.27.
 fn open_with_default_options(hwnd: HWND, dir: &std::path::Path) -> ICoreWebView2Controller {
+    let _ignored_layers = ignore_conflicting_layers();
     let dir = dir.to_string_lossy().into_owned();
     let (tx, rx) = mpsc::channel();
     CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
@@ -104,6 +105,19 @@ fn assert_invalid_state<T>(result: wadesk::error::Result<T>, stage: Stage) {
         Err(other) => panic!("unexpected error: {other}"),
         Ok(_) => panic!("{stage:?} unexpectedly succeeded"),
     }
+}
+
+// Covers the HIGHDPIAWARE conflict only on a PC that has that setting for msedgewebview2.exe;
+// tests never write the registry.
+#[test]
+#[ignore = "requires an interactive Windows desktop and WebView2"]
+fn controller_starts_with_the_compatibility_settings_of_this_pc() {
+    with_window(|hwnd, profile| {
+        let before = std::env::var_os("__COMPAT_LAYER");
+        let controller = WebViewHost::create_controller(hwnd, profile).unwrap();
+        unsafe { controller.Close().unwrap() };
+        assert_eq!(std::env::var_os("__COMPAT_LAYER"), before);
+    });
 }
 
 // Only creates controllers. Navigation lives in WebViewHost::create, which is not called here.
