@@ -488,6 +488,8 @@ fn the_page_gets_the_keyboard_when_the_window_is_activated() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         let mut window = create("focus", "WaDesk", false);
         let hwnd = window.hwnd;
+        // This test has its own process, so no other test sees the changed environment.
+        let ignored_layers = wadesk::webview::startup::ignore_conflicting_layers();
         let (tx, rx) = std::sync::mpsc::channel();
         CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
             Box::new(move |handler| {
@@ -521,6 +523,7 @@ fn the_page_gets_the_keyboard_when_the_window_is_activated() {
         )
         .unwrap();
         let controller = rx.recv().unwrap();
+        drop(ignored_layers);
         let webview = controller.CoreWebView2().unwrap();
         webview.NavigateToString(w!("<input autofocus>")).unwrap();
         window.attach_webview(WebViewHost {

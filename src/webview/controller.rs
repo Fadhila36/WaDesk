@@ -144,6 +144,7 @@ impl WebViewHost {
     pub fn create_controller(hwnd: HWND, user_data_dir: &Path) -> Result<ICoreWebView2Controller> {
         // 1. Verifikasi WebView2 terpasang
         ensure_webview2_installed()?;
+        let _ignored_layers = super::startup::ignore_conflicting_layers();
 
         // Limit the browser's ordinary disk cache per profile; site storage is separate.
         let env_options: ICoreWebView2EnvironmentOptions =

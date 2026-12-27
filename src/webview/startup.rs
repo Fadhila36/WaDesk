@@ -2,6 +2,7 @@
 
 use crate::config::{AppPaths, DEFAULT_PROFILE_ID};
 use crate::error::WaDeskError;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,13 +27,15 @@ const BROWSER_EXE: &str = "msedgewebview2.exe";
 const LAYERS_KEY: PCWSTR =
     w!("Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers");
 const DPI_FLAGS: [&str; 5] = [
-    "HIGHDPIAWARE",
+    HIGH_DPI_AWARE,
     "DPIUNAWARE",
     "GDIDPISCALING",
     "PERPROCESSSYSTEMDPIFORCEON",
     "PERPROCESSSYSTEMDPIFORCEOFF",
 ];
+const HIGH_DPI_AWARE: &str = "HIGHDPIAWARE";
 const RUN_AS_ADMIN: &str = "RUNASADMIN";
+const LAYER_VARIABLE: &str = "__COMPAT_LAYER";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -275,6 +278,47 @@ fn read_layers(exes: &ExesInUse) -> Vec<Layer> {
     found
 }
 
+/// HIGHDPIAWARE memaksa browser menjadi per-monitor DPI aware, sedangkan WaDesk DPI unaware.
+/// WebView2 menolak perbedaan itu dengan ERROR_INVALID_STATE saat membuat controller.
+fn forces_browser_dpi(layers: &[Layer]) -> bool {
+    layers.iter().any(|layer| {
+        exe_name(&layer.path).eq_ignore_ascii_case(BROWSER_EXE)
+            && layer.flags.iter().any(|flag| flag == HIGH_DPI_AWARE)
+    })
+}
+
+/// Selama nilai ini ada, `__COMPAT_LAYER` berisi "!" untuk proses anak. Pada PC Windows 11 yang
+/// gagal, browser lalu dimulai tanpa HIGHDPIAWARE dari registry. Ini hasil pengujian, bukan
+/// perilaku terdokumentasi: arsip KB 286705 hanya menyebut "!" sebagai awalan nama layer.
+/// Pengaruhnya pada setelan registry lain belum diketahui. Registry tidak diubah, dan nilai
+/// semula variabel ini dipulihkan sesudahnya.
+pub struct IgnoredLayers {
+    previous: Option<OsString>,
+}
+
+impl IgnoredLayers {
+    fn start() -> Self {
+        let previous = std::env::var_os(LAYER_VARIABLE);
+        std::env::set_var(LAYER_VARIABLE, "!");
+        Self { previous }
+    }
+}
+
+impl Drop for IgnoredLayers {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(LAYER_VARIABLE, value),
+            None => std::env::remove_var(LAYER_VARIABLE),
+        }
+    }
+}
+
+/// Pegang hasilnya sampai controller dibuat. `None` jika tidak ada setelan yang bentrok.
+pub fn ignore_conflicting_layers() -> Option<IgnoredLayers> {
+    let layers = read_layers(&ExesInUse::detect(webview2_version().as_deref()));
+    forces_browser_dpi(&layers).then(IgnoredLayers::start)
+}
+
 fn webview2_version() -> Option<String> {
     let mut version = PWSTR::null();
     unsafe { GetAvailableCoreWebView2BrowserVersionString(PCWSTR::null(), &mut version) }.ok()?;
@@ -451,6 +495,12 @@ fn webview_text(
         if has(&|flag| flag == RUN_AS_ADMIN) {
             text.push_str("• Hapus centang Run this program as an administrator.\n");
         }
+        if forces_browser_dpi(layers) {
+            text.push_str(
+                "WaDesk sudah meminta Windows mengabaikan setelan HIGHDPIAWARE itu, tetapi \
+                 WebView2 tetap gagal.\n",
+            );
+        }
         text.push_str("WaDesk tidak mengubah setelan ini.\n");
     }
 
@@ -588,6 +638,46 @@ mod tests {
     }
 
     #[test]
+    fn only_a_dpi_aware_browser_needs_its_layers_ignored() {
+        // Nilai tanpa "~" adalah bentuk yang ditemukan pada komputer yang gagal.
+        for data in [
+            "HIGHDPIAWARE",
+            "~ HIGHDPIAWARE",
+            "~ RUNASADMIN highdpiaware",
+        ] {
+            assert!(forces_browser_dpi(&[layer(false, data)]), "{data}");
+            assert!(forces_browser_dpi(&[layer(true, data)]), "{data}");
+        }
+        assert!(!forces_browser_dpi(&[]));
+        assert!(!forces_browser_dpi(&[layer(
+            false,
+            "~ RUNASADMIN DPIUNAWARE"
+        )]));
+        let own = match_layer(false, OWN, "~ HIGHDPIAWARE", &exes(None, None)).unwrap();
+        assert!(!forces_browser_dpi(&[own]));
+    }
+
+    #[test]
+    fn ignoring_layers_is_undone_afterwards() {
+        let value = || std::env::var(LAYER_VARIABLE).ok();
+        let original = std::env::var_os(LAYER_VARIABLE);
+        for before in [None, Some("RunAsInvoker")] {
+            match before {
+                Some(before) => std::env::set_var(LAYER_VARIABLE, before),
+                None => std::env::remove_var(LAYER_VARIABLE),
+            }
+            let ignored = IgnoredLayers::start();
+            assert_eq!(value().as_deref(), Some("!"));
+            drop(ignored);
+            assert_eq!(value().as_deref(), before);
+        }
+        match original {
+            Some(original) => std::env::set_var(LAYER_VARIABLE, original),
+            None => std::env::remove_var(LAYER_VARIABLE),
+        }
+    }
+
+    #[test]
     fn matches_only_the_files_in_use() {
         let old = r"C:\Users\Budi\EdgeWebView\156.0.9.9\msedgewebview2.exe";
         let system = r"C:\Windows\System32\Microsoft-Edge-WebView\msedgewebview2.exe";
@@ -711,6 +801,11 @@ mod tests {
         assert!(text.contains(BROWSER) && text.contains("HIGHDPIAWARE (pengguna ini)"));
         assert!(text.contains("Change high DPI settings"));
         assert!(text.contains("WaDesk tidak mengubah setelan ini"));
+        // Windows mungkin tidak mengabaikannya, jadi setelan itu tidak boleh dianggap bukan penyebab.
+        assert!(text.contains(
+            "sudah meminta Windows mengabaikan setelan HIGHDPIAWARE itu, tetapi WebView2 tetap gagal"
+        ));
+        assert!(!text.contains("hal lain"));
         assert!(!text.contains("all users") && !text.contains("as an administrator"));
 
         let text = webview_text(
@@ -721,7 +816,7 @@ mod tests {
         );
         assert!(text.contains("Change settings for all users"));
         assert!(text.contains("Run this program as an administrator"));
-        assert!(!text.contains("high DPI"));
+        assert!(!text.contains("high DPI") && !text.contains("sudah meminta"));
     }
 
     #[test]
